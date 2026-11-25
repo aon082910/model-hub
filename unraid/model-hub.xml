@@ -16,7 +16,8 @@ collections, filament inventory and a print queue. AI tagging/search can run
 against a local Ollama instance (nothing leaves your network) or an external
 OpenRouter/OpenAI-compatible API using your own key -- switch anytime from
 the in-app Settings tab. Point "Library Path" at the share where your STL/3MF
-files already live; nothing is modified on disk, files are only read and hashed.
+files already live. Model Hub only reads and hashes your files; the one exception is
+the duplicate cleanup, which deletes files from disk, and only when you choose to.
 
 On first open you'll be asked to create an admin login (or set Admin
 Username/Password below to skip that screen). Also includes print time/filament
@@ -516,7 +517,7 @@ Community Applications first) if you want local AI instead of an API key.</Requi
 
   <Config Name="WebUI Port" Target="8420" Default="8420" Mode="tcp" Description="Port for the Model Hub web interface" Type="Port" Display="always" Required="true" Mask="false">8420</Config>
 
-  <Config Name="Library Path" Target="/data" Default="/mnt/user/models/model-hub-library" Mode="rw" Description="Folder containing your STL/3MF/OBJ/STEP/FBX files. Read-only usage: files are hashed and thumbnailed, never modified." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/models/model-hub-library</Config>
+  <Config Name="Library Path" Target="/data" Default="/mnt/user/models/model-hub-library" Mode="rw" Description="Folder containing your STL/3MF/OBJ/STEP/FBX files. Files are read, hashed and thumbnailed, never changed. Only the duplicate cleanup can delete files, and only when you choose to." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/models/model-hub-library</Config>
 
   <Config Name="App Config/DB" Target="/config" Default="/mnt/user/appdata/model-hub" Mode="rw" Description="Where the SQLite database, thumbnails, and settings are stored." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/model-hub</Config>
 
@@ -537,6 +538,7 @@ Community Applications first) if you want local AI instead of an API key.</Requi
   <Config Name="Admin Username" Target="AUTH_USERNAME" Default="" Mode="" Description="Creates the admin login automatically on first start. Leave blank to set it up from the WebUI's first-run screen instead." Type="Variable" Display="always" Required="false" Mask="false"></Config>
 
   <Config Name="Admin Password" Target="AUTH_PASSWORD" Default="" Mode="" Description="Paired with Admin Username above. Leave both blank to use the in-app setup screen instead (recommended -- avoids the password sitting in plain text in the container's env)." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Trust Proxy Headers" Target="TRUST_PROXY_HEADERS" Default="" Mode="" Description="Set to true only when Model Hub sits behind a reverse proxy. The login limit and the sign-in log then use the address the proxy reports instead of the proxy&apos;s own." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
 
   <Config Name="Slicer CLI Path (advanced)" Target="SLICER_CLI_PATH" Default="" Mode="" Description="Optional: absolute path *inside the container* to a headless slicer CLI binary (e.g. an extracted PrusaSlicer/OrcaSlicer AppImage) for exact print time/filament estimates instead of the built-in volumetric approximation. Bind-mount the binary in via 'Add another Path' first, then point this at it." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
 </Container>

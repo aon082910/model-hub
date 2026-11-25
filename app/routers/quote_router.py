@@ -12,7 +12,8 @@ HEADERS = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex", "Referrer-Pol
 
 
 def _order(session: Session, request: Request, given: str):
-    client = request.client.host if request.client else "unknown"
+    from app.auth import client_ip
+    client = client_ip(request)
     if quotes.too_many_misses(client):
         raise HTTPException(429, "Too many tries. Wait a few minutes")
     order = quotes.find(session, given)

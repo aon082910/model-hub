@@ -2,18 +2,22 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlmodel import Session, select
 
+import threading
+
 from app import signin
 
 from app.db import get_session
 from app.settings_store import get_setting, set_setting
 from app.auth import (
-    is_configured, hash_password, verify_password, make_session_token,
+    is_configured, hash_password, verify_password, make_session_token, session_stamp, sign_out_everyone,
+    client_ip as _client_ip,
     SESSION_COOKIE, SESSION_TTL_SECONDS, ensure_extension_api_key,
     check_login_rate_limit, record_failed_login, clear_login_attempts,
 )
 from app.models import AppUser
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+_setup_lock = threading.Lock()   # first-run setup must create exactly one admin, even with two requests at once
 
 
 @router.get("/status")
@@ -25,20 +29,24 @@ def status(session: Session = Depends(get_session)):
 def setup(payload: dict, session: Session = Depends(get_session)):
     """First-run only: creates the single admin account. Refuses once one exists --
     use /api/auth/login (and change the password from Settings) after that."""
-    if is_configured(session):
-        raise HTTPException(409, "Already configured")
-    username = (payload.get("username") or "").strip()
+    username = payload.get("username") or ""
     password = payload.get("password") or ""
-    if not username or len(password) < 8:
-        raise HTTPException(400, "Username required, password must be at least 8 characters")
-    set_setting(session, "auth_username", username)
-    set_setting(session, "auth_password_hash", hash_password(password))
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise HTTPException(400, "Username and password must be text")
+    username = username.strip()
+    with _setup_lock:
+        if is_configured(session):
+            raise HTTPException(409, "Already configured")
+        if not username or len(password) < 8:
+            raise HTTPException(400, "Username required, password must be at least 8 characters")
+        set_setting(session, "auth_username", username)
+        set_setting(session, "auth_password_hash", hash_password(password))
     ensure_extension_api_key(session)
     return {"status": "ok"}
 
 
-def _start_session(request: Request, response, username: str) -> None:
-    token = make_session_token(username)
+def _start_session(request: Request, response, username: str, session: Session) -> None:
+    token = make_session_token(username, session_stamp(session, username))
     # behind an HTTPS reverse proxy the cookie must travel only over HTTPS
     secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
     response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_TTL_SECONDS, httponly=True, samesite="lax", secure=secure)
@@ -46,7 +54,7 @@ def _start_session(request: Request, response, username: str) -> None:
 
 @router.post("/login")
 def login(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     retry_after = check_login_rate_limit(client_ip)
     if retry_after is not None:
         raise HTTPException(
@@ -85,7 +93,7 @@ def login(payload: dict, request: Request, response: Response, session: Session 
             signin.audit(session, username, f"Wrong second-step code for {signin._clean(username)} from {client_ip}")
             return JSONResponse(status_code=401, content={"detail": "That code is not right", "totp_required": True})
     clear_login_attempts(client_ip)
-    _start_session(request, response, username)
+    _start_session(request, response, username, session)
     signin.audit(session, username, f"Signed in from {client_ip}")
     return {"status": "ok"}
 
@@ -95,7 +103,7 @@ def oidc_start(request: Request, session: Session = Depends(get_session)):
     """Send the browser to the single sign-on provider."""
     if not signin.oidc_enabled(session):
         raise HTTPException(404, "Single sign-on is not set up")
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     retry_after = check_login_rate_limit(client_ip)
     if retry_after is not None:
         raise HTTPException(429, f"Too many login attempts. Try again in {retry_after} seconds.", headers={"Retry-After": str(retry_after)})
@@ -107,7 +115,7 @@ def oidc_start(request: Request, session: Session = Depends(get_session)):
 
 @router.get("/oidc/callback")
 def oidc_callback(request: Request, code: str = "", state: str = "", error: str = "", session: Session = Depends(get_session)):
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     retry_after = check_login_rate_limit(client_ip)
     if retry_after is not None:
         raise HTTPException(429, f"Too many login attempts. Try again in {retry_after} seconds.", headers={"Retry-After": str(retry_after)})
@@ -122,7 +130,7 @@ def oidc_callback(request: Request, code: str = "", state: str = "", error: str 
         return RedirectResponse("/?sso_error=" + quote(str(e)[:200]), status_code=302)
     clear_login_attempts(client_ip)
     response = RedirectResponse("/", status_code=302)
-    _start_session(request, response, user.username)
+    _start_session(request, response, user.username, session)
     signin.audit(session, user.username, f"Signed in with single sign-on from {client_ip}")
     return response
 
@@ -191,7 +199,7 @@ def two_step_disable(payload: dict, request: Request, session: Session = Depends
 
 
 @router.post("/me/password")
-def change_own_password(payload: dict, request: Request, session: Session = Depends(get_session)):
+def change_own_password(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
     """A member's or viewer's own password (the administrator uses /change-password)."""
     user = getattr(request.state, "user", None) or {}
     if user.get("role") not in ("member", "viewer", "printer"):
@@ -205,6 +213,7 @@ def change_own_password(payload: dict, request: Request, session: Session = Depe
     row.password_hash = hash_password(new_password)
     session.add(row)
     session.commit()
+    _start_session(request, response, row.username, session)   # other sessions end; this one carries on
     return {"status": "ok"}
 
 
@@ -217,8 +226,19 @@ def logout(request: Request, response: Response, session: Session = Depends(get_
     return {"status": "ok"}
 
 
+@router.post("/logout-all")
+def logout_all(request: Request, response: Response, session: Session = Depends(get_session)):
+    """Administrator only: ends every signed-in session (a stolen or forgotten browser), then signs this one back in."""
+    user = getattr(request.state, "user", None) or {}
+    sign_out_everyone(session)
+    signin.audit(session, user.get("username") or "admin", "Signed out every session")
+    if user.get("username") and user.get("role") == "admin":
+        _start_session(request, response, user["username"], session)
+    return {"status": "ok"}
+
+
 @router.post("/change-password")
-def change_password(payload: dict, session: Session = Depends(get_session)):
+def change_password(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
     stored_hash = get_setting(session, "auth_password_hash")
     if not stored_hash or not verify_password(payload.get("current_password") or "", stored_hash):
         raise HTTPException(401, "Current password is incorrect")
@@ -226,4 +246,6 @@ def change_password(payload: dict, session: Session = Depends(get_session)):
     if len(new_password) < 8:
         raise HTTPException(400, "New password must be at least 8 characters")
     set_setting(session, "auth_password_hash", hash_password(new_password))
+    user = getattr(request.state, "user", None) or {}
+    _start_session(request, response, user.get("username") or get_setting(session, "auth_username"), session)
     return {"status": "ok"}

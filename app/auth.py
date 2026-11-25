@@ -44,8 +44,25 @@ def _secret_key() -> bytes:
     if SECRET_KEY_PATH.exists():
         return SECRET_KEY_PATH.read_bytes()
     key = secrets.token_bytes(32)
-    SECRET_KEY_PATH.write_bytes(key)
+    # create owner-only, and never overwrite a key another worker wrote a moment ago
+    try:
+        fd = os.open(SECRET_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return SECRET_KEY_PATH.read_bytes()
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(key)
     return key
+
+
+def client_ip(request: Request) -> str:
+    """The caller's address for login limits and the audit log. Behind a reverse proxy every request
+    comes from the proxy, so set TRUST_PROXY_HEADERS=true to use the address the proxy reports
+    (the last X-Forwarded-For entry, which is the one the proxy itself added)."""
+    if os.environ.get("TRUST_PROXY_HEADERS", "").lower() in ("1", "true", "yes"):
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",")[-1].strip() or "unknown"
+    return request.client.host if request.client else "unknown"
 
 
 def hash_password(password: str, salt: bytes = None) -> str:
@@ -64,25 +81,42 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(expected.hex(), digest_hex)
 
 
-def make_session_token(username: str) -> str:
+def session_stamp(session: Session, username: str) -> str:
+    """Changes whenever this login's password changes or the administrator signs everyone out.
+    A session token carries the stamp it was issued with, so changing either invalidates old tokens."""
+    if username == get_setting(session, "auth_username"):
+        credential = get_setting(session, "auth_password_hash") or ""
+    else:
+        from app.models import AppUser
+        row = session.exec(select(AppUser).where(AppUser.username == username)).first()
+        credential = (row.password_hash or "") if row else ""
+    epoch = get_setting(session, "session_epoch") or "0"
+    return hashlib.sha256(f"{credential}|{epoch}".encode()).hexdigest()[:20]
+
+
+def sign_out_everyone(session: Session) -> None:
+    set_setting(session, "session_epoch", secrets.token_hex(8))
+
+
+def make_session_token(username: str, stamp: str = "") -> str:
     expiry = int(time.time()) + SESSION_TTL_SECONDS
-    payload = f"{username}:{expiry}"
+    payload = f"{username}:{expiry}:{stamp}"
     sig = hmac.new(_secret_key(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}:{sig}"
 
 
-def verify_session_token(token: str) -> str | None:
+def verify_session_token(token: str):
+    """(username, stamp) for a genuine, unexpired token, else None. Tokens from before stamps existed fail to parse."""
     try:
-        username, expiry, sig = token.rsplit(":", 2)
+        username, expiry, stamp, sig = token.rsplit(":", 3)
+        expired = int(expiry) < time.time()
     except ValueError:
         return None
-    payload = f"{username}:{expiry}"
+    payload = f"{username}:{expiry}:{stamp}"
     expected = hmac.new(_secret_key(), payload.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    if not hmac.compare_digest(expected, sig) or expired:
         return None
-    if int(expiry) < time.time():
-        return None
-    return username
+    return username, stamp
 
 
 LOGIN_MAX_ATTEMPTS = 5
@@ -144,7 +178,7 @@ ROLES = ("member", "viewer", "printer")
 ADMIN_ONLY_PREFIXES = ("/api/settings", "/api/backup", "/api/users", "/api/access-groups", "/api/printers", "/api/tokens", "/api/spoolman", "/api/sensors")
 # ...and these they alone may change (members can still look): they delete files from disk
 ADMIN_ONLY_WRITE_PREFIXES = ("/api/duplicates",)
-ADMIN_ONLY_PATHS = {"/api/library/non-model-files/remove", "/api/system/update-check", "/api/activity/export.csv", "/api/system/logs", "/api/system/support-bundle.zip"}
+ADMIN_ONLY_PATHS = {"/api/auth/logout-all", "/api/library/non-model-files/remove", "/api/system/update-check", "/api/activity/export.csv", "/api/system/logs", "/api/system/support-bundle.zip"}
 # Everyone signed in may manage their own sign-in (password and second step), whatever their role
 SELF_SERVICE = ("/api/auth/me/password", "/api/auth/2fa/")
 # Share links are secrets: viewers may not even list them
@@ -215,7 +249,10 @@ def current_user(request: Request, session: Session):
     "importer" for the browser extension's API key. None when not signed in. Roles are looked up
     on every request, so deleting a user or changing a role takes effect immediately."""
     token = request.cookies.get(SESSION_COOKIE)
-    username = verify_session_token(token) if token else None
+    verified = verify_session_token(token) if token else None
+    username = None
+    if verified and hmac.compare_digest(verified[1], session_stamp(session, verified[0])):
+        username = verified[0]
     if username is not None:
         if username == get_setting(session, "auth_username"):
             return {"username": username, "role": "admin"}
