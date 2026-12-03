@@ -1,7 +1,7 @@
 """The library's filters and sort orders, shared by the model list, saved searches and bulk edit."""
 from typing import Optional
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlmodel import Session, select
 
 from app.config import MODEL_EXTENSIONS
@@ -12,7 +12,7 @@ from app.models import (
 from app.settings_store import get_setting
 
 FILTER_KEYS = ("q", "tag", "extension", "duplicates_only", "printed", "designer", "license", "collection_id",
-               "project_id", "linked", "fits_bed", "has_notes", "latest_only", "failed_before", "fits_printer", "favorite", "known")
+               "project_id", "linked", "fits_bed", "has_notes", "latest_only", "group_families", "failed_before", "fits_printer", "favorite", "known")
 SORT_KEYS = ("id", "name", "newest", "oldest", "largest", "smallest", "last_printed", "popular")
 
 
@@ -112,6 +112,21 @@ def conditions(session: Session, f: dict) -> list:
     return out
 
 
+def one_per_family(conds: list):
+    """A condition keeping one row per group of files (a family): the one marked to print, else one with a picture,
+    else a 3MF, else the oldest. It picks among the rows the other conditions let through, so a search that only
+    matches one file of a group still finds the group."""
+    rank = func.row_number().over(
+        partition_by=func.coalesce(Model3D.family_id, -Model3D.id),
+        order_by=[case((Model3D.recommended.is_(True), 0), else_=1), case((Model3D.thumbnail_path.is_(None), 1), else_=0),
+                  case((Model3D.extension == ".3mf", 0), else_=1), Model3D.id]).label("rank")
+    inner = select(Model3D.id.label("mid"), rank)
+    for c in conds:
+        inner = inner.where(c)
+    inner = inner.subquery()
+    return Model3D.id.in_(select(inner.c.mid).where(inner.c.rank == 1))
+
+
 def order_by(sort: Optional[str]):
     """The ORDER BY for a sort key, plus the outer join it needs (or None)."""
     sort = sort if sort in SORT_KEYS else "id"
@@ -141,7 +156,7 @@ def parse_flags(raw: dict) -> dict:
     """Turn query-string style values ('true', 'false', '') into the booleans conditions() expects."""
     out = dict(raw)
     out.pop('_owner', None)     # who is asking is decided by the server, never by the request body
-    for key in ("duplicates_only", "printed", "linked", "fits_bed", "has_notes", "latest_only", "failed_before", "favorite"):
+    for key in ("duplicates_only", "printed", "linked", "fits_bed", "has_notes", "latest_only", "group_families", "failed_before", "favorite"):
         value = out.get(key)
         if isinstance(value, str):
             out[key] = True if value == "true" else False if value == "false" else None

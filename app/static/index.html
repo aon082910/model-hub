@@ -81,6 +81,7 @@
         </select>
         <label class="inline-check"><input type="checkbox" id="f-fits"> Fits my printer's bed</label>
         <label class="inline-check"><input type="checkbox" id="f-notes"> Has notes</label>
+        <label class="inline-check" title="Files grouped as one model (its parts, or its versions) show as a single card"><input type="checkbox" id="f-grouped" checked> One card per model</label>
         <label class="inline-check"><input type="checkbox" id="f-latest"> Latest versions only</label>
         <label class="inline-check"><input type="checkbox" id="f-failed"> Failed before</label>
         <label class="inline-check"><input type="checkbox" id="f-favorite"> Starred</label>
@@ -92,6 +93,7 @@
         <button id="f-save" type="button">Save this search</button>
         <button id="f-delete-saved" type="button">Delete the chosen one</button>
         <button id="f-clear" type="button">Clear filters</button>
+        <button id="group-folders-btn" type="button" title="Make the model files in each folder one model, with one card in the library">Group files by folder...</button>
         <span id="f-status" class="muted"></span>
       </div>
     </details>
@@ -106,6 +108,7 @@
         <option value="add_project">Add to a project</option><option value="remove_project">Remove from a project</option>
         <option value="set_designer">Set the designer</option><option value="set_license">Set the license</option>
         <option value="queue">Add to the print queue</option>
+        <option value="group">Combine into one model</option>
       </select>
       <input id="bulk-text" placeholder="value">
       <select id="bulk-choice" class="hidden"></select>

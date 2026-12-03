@@ -19,7 +19,8 @@ def family_summary(session: Session, model: Model3D) -> Optional[dict]:
     if not family:
         return None
     return {"id": family.id, "name": family.name, "members": [
-        {"id": m.id, "filename": m.filename, "version_label": m.version_label, "created_at": m.created_at, "size_bytes": m.size_bytes}
+        {"id": m.id, "filename": m.filename, "extension": m.extension, "version_label": m.version_label, "created_at": m.created_at,
+         "size_bytes": m.size_bytes, "recommended": m.recommended}
         for m in members(session, family.id)]}
 
 
@@ -81,3 +82,52 @@ def suggest(session: Session, model: Model3D, limit: int = 10) -> list:
         if len(out) >= limit:
             break
     return out
+
+
+# ---------- one model made of several files (a figure and its diorama, the 3MF and the STLs...) ----------
+
+MAX_FOLDER_FILES = 50     # a folder with more model files than this is a dump of many models, not one model
+
+
+def _folder(path: str) -> str:
+    """The folder a model file sits in, relative to the library ("" for the library folder itself)."""
+    return path.replace("\\", "/").rsplit("/", 1)[0] if "/" in path.replace("\\", "/") else ""
+
+
+def folder_groups(session: Session) -> list:
+    """Folders holding 2..MAX_FOLDER_FILES model files that are not already one group, as
+    [{"folder", "name", "model_ids", "files", "skipped"}]. Files at the top of the library are never grouped:
+    that folder holds many unrelated models. A file already grouped with files in another folder stays where it is
+    (it is counted in "skipped")."""
+    from app.config import MODEL_EXTENSIONS
+    rows = session.exec(select(Model3D.id, Model3D.path, Model3D.family_id)
+                        .where(Model3D.extension.in_(MODEL_EXTENSIONS))).all()
+    by_folder, folder_of_family = {}, {}
+    for mid, path, fid in rows:
+        folder = _folder(path)
+        by_folder.setdefault(folder, []).append((mid, fid))
+        if fid:
+            folder_of_family.setdefault(fid, set()).add(folder)
+    out = []
+    for folder, items in sorted(by_folder.items()):
+        if not folder or len(items) < 2 or len(items) > MAX_FOLDER_FILES:
+            continue
+        usable = [(mid, fid) for mid, fid in items if not fid or folder_of_family[fid] == {folder}]
+        fids = {fid for _, fid in usable}
+        if len(usable) < 2 or (len(fids) == 1 and None not in fids):     # too few, or already one group
+            continue
+        out.append({"folder": folder, "name": folder.rsplit("/", 1)[-1][:40], "model_ids": [mid for mid, _ in usable],
+                    "files": len(usable), "skipped": len(items) - len(usable)})
+    return out
+
+
+def group_by_folder(session: Session, folders: Optional[list] = None) -> dict:
+    """Group the files of each folder from folder_groups() (or only the folders named) into one model. Commits.
+    Running it again later adds new files to their folder's group."""
+    wanted = set(folders) if folders is not None else None
+    groups = [g for g in folder_groups(session) if wanted is None or g["folder"] in wanted]
+    for g in groups:
+        existing = session.exec(select(Model3D.family_id).where(Model3D.id.in_(g["model_ids"]), Model3D.family_id.is_not(None))).first()
+        keep_name = existing and (session.get(ModelFamily, existing) or ModelFamily()).name
+        group(session, g["model_ids"], None if keep_name else g["name"])
+    return {"groups": len(groups), "files": sum(g["files"] for g in groups)}

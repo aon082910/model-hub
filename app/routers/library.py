@@ -14,7 +14,7 @@ from app.routers.favorites import owner_of
 from app.db import get_session
 from app import print_outcomes
 from app.models import (
-    Collection, Model3D, ModelCollectionLink, ModelTagLink, PrintLog, Project, ProjectModelLink, QueueItem, Tag,
+    Collection, Model3D, ModelCollectionLink, ModelFamily, ModelTagLink, PrintLog, Project, ProjectModelLink, QueueItem, Tag,
 )
 from app.config import ARCHIVE_EXTENSIONS, LIBRARY_PATH, MESH_EXTENSIONS, MODEL_EXTENSIONS, THUMB_DIR
 from app.library_maintenance import LibraryMaintenanceBusy
@@ -68,6 +68,7 @@ def list_models(
     fits_bed: bool = False,
     has_notes: bool = False,
     latest_only: bool = False,
+    group_families: bool = False,
     failed_before: bool = False,
     fits_printer: Optional[int] = None,
     favorite: bool = False,
@@ -93,6 +94,8 @@ def list_models(
         conditions = library_filters.conditions(session, filters)
     except library_filters.FilterError as e:
         raise HTTPException(400, str(e))
+    if group_families:      # one card per group of files (the files of one model, or versions of one): pick its cover
+        conditions = conditions + [library_filters.one_per_family(conditions)]
     ordering, joined = library_filters.order_by(sort)
 
     count_stmt = select(func.count()).select_from(Model3D)
@@ -109,7 +112,18 @@ def list_models(
     response.headers["X-Total-Count"] = str(total)
     response.headers["X-Limit"] = str(limit)
     response.headers["X-Offset"] = str(offset)
-    return _with_tags(session, models)
+    rows = _with_tags(session, models)
+    family_ids = {m.family_id for m in models if m.family_id}
+    if family_ids:
+        sizes = dict(session.exec(select(Model3D.family_id, func.count(Model3D.id))
+                                  .where(Model3D.family_id.in_(family_ids), Model3D.extension.in_(MODEL_EXTENSIONS))
+                                  .group_by(Model3D.family_id)).all())
+        names = {f.id: f.name for f in session.exec(select(ModelFamily).where(ModelFamily.id.in_(family_ids))).all()}
+        for row in rows:
+            if row.get("family_id"):
+                row["group_files"] = sizes.get(row["family_id"], 1)
+                row["group_name"] = names.get(row["family_id"])
+    return rows
 
 
 def _with_tags(session: Session, models: list) -> list:

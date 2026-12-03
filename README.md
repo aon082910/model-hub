@@ -28,7 +28,8 @@ Image: [allornothing/model-hub](https://hub.docker.com/r/allornothing/model-hub)
 
 1. Open the UI and create your admin account (or set `AUTH_USERNAME` and `AUTH_PASSWORD` in the template).
 2. Click **Rescan Library**.
-3. Optional: in **Settings**, pick an AI mode. For local AI, install Ollama from Community Applications and run `ollama pull llava` and `ollama pull nomic-embed-text`, then set `OLLAMA_HOST` to it.
+3. Optional: if each model sits in its own folder (a figure, its base and the STLs next to the 3MF), open **Filters** and click **Group files by folder**. Each folder then shows as one card. To combine files by hand, click **Select**, pick them and choose **Combine into one model**.
+4. Optional: in **Settings**, pick an AI mode. For local AI, install Ollama from Community Applications and run `ollama pull llava` and `ollama pull nomic-embed-text`, then set `OLLAMA_HOST` to it.
 
 ## Help
 

@@ -22,7 +22,7 @@ def _label(value) -> Optional[str]:
 
 def _json(session: Session, family: ModelFamily) -> dict:
     return {"id": family.id, "name": family.name, "members": [
-        {"id": m.id, "filename": m.filename, "version_label": m.version_label, "created_at": m.created_at}
+        {"id": m.id, "filename": m.filename, "extension": m.extension, "version_label": m.version_label, "created_at": m.created_at}
         for m in families.members(session, family.id)]}
 
 
@@ -49,6 +49,23 @@ def suggest(model_id: int, session: Session = Depends(get_session)):
     if not model:
         raise HTTPException(404, "Model not found")
     return {"suggestions": families.suggest(session, model)}
+
+
+@router.get("/by-folder")
+def folder_preview(session: Session = Depends(get_session)):
+    """What "group files by folder" would do: the folders whose files would become one model each."""
+    groups = families.folder_groups(session)
+    return {"groups": [{k: g[k] for k in ("folder", "name", "files", "skipped")} for g in groups],
+            "folders": len(groups), "files": sum(g["files"] for g in groups)}
+
+
+@router.post("/by-folder")
+def group_by_folder(payload: Optional[dict] = None, session: Session = Depends(get_session)):
+    """Make the model files in each folder one model (one card in the library). {"folders": [...]} limits it to those folders."""
+    folders = (payload or {}).get("folders")
+    if folders is not None and not (isinstance(folders, list) and all(isinstance(f, str) for f in folders)):
+        raise HTTPException(400, "folders must be a list of folder names")
+    return families.group_by_folder(session, folders)
 
 
 @router.get("/{family_id}")

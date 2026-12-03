@@ -325,6 +325,7 @@ function libraryParams() {
   if ($('#f-fits').checked) params.set('fits_bed', 'true');
   if ($('#f-notes').checked) params.set('has_notes', 'true');
   if ($('#f-latest').checked) params.set('latest_only', 'true');
+  if ($('#f-grouped').checked) params.set('group_families', 'true');
   if ($('#f-failed').checked) params.set('failed_before', 'true');
   if ($('#f-favorite').checked) params.set('favorite', 'true');
   put('fits_printer', $('#f-fits-printer').value);
@@ -345,6 +346,7 @@ function setLibraryFilters(values) {
   $('#f-fits').checked = values.fits_bed === true || values.fits_bed === 'true';
   $('#f-notes').checked = values.has_notes === true || values.has_notes === 'true';
   $('#f-latest').checked = values.latest_only === true || values.latest_only === 'true';
+  $('#f-grouped').checked = values.group_families !== false && values.group_families !== 'false';   // on unless turned off
   $('#f-failed').checked = values.failed_before === true || values.failed_before === 'true';
   $('#f-favorite').checked = values.favorite === true || values.favorite === 'true';
   $('#f-fits-printer').value = values.fits_printer ? String(values.fits_printer) : '';
@@ -371,9 +373,24 @@ async function loadFilterChoices() {
 let savedSearches = [];
 
 ['#f-designer', '#f-license'].forEach(sel => $(sel).addEventListener('input', debounce(filtersChanged, 400)));
-['#f-collection', '#f-project', '#f-linked', '#f-sort', '#f-fits', '#f-notes', '#f-latest', '#f-failed', '#f-favorite', '#f-fits-printer', '#f-known'].forEach(sel => $(sel).addEventListener('change', filtersChanged));
+['#f-collection', '#f-project', '#f-linked', '#f-sort', '#f-fits', '#f-notes', '#f-latest', '#f-grouped', '#f-failed', '#f-favorite', '#f-fits-printer', '#f-known'].forEach(sel => $(sel).addEventListener('change', filtersChanged));
 $('#library-filters').addEventListener('toggle', () => { if ($('#library-filters').open) loadFilterChoices(); });
 $('#f-clear').addEventListener('click', () => { setLibraryFilters({}); filtersChanged(); });
+$('#group-folders-btn').addEventListener('click', async () => {
+  const res = await fetch('/api/families/by-folder');
+  if (!res.ok) { $('#f-status').textContent = await sourceErrorText(res); return; }
+  const plan = await res.json();
+  if (!plan.folders) { $('#f-status').textContent = 'Nothing to group: no folder holds several model files that are not one model already.'; return; }
+  const sample = plan.groups.slice(0, 8).map(g => `  ${g.folder} (${g.files} files)`).join('\n');
+  const more = plan.folders > 8 ? `\n  ...and ${plan.folders - 8} more` : '';
+  if (!confirm(`Make the files in each of these ${plan.folders} folders one model (${plan.files} files in all)?\n\n${sample}${more}\n\n`
+    + 'Each folder then shows as one card. Files at the top of the library folder are left alone, and so are folders with more than 50 model files. '
+    + 'Nothing is moved or deleted; "Leave group" on a model page takes a file out again.')) return;
+  const r = await fetch('/api/families/by-folder', { method: 'POST' });
+  const done = await r.json().catch(() => ({}));
+  if (r.ok) await loadModels();         // it clears the status line, so the result goes there after
+  $('#f-status').textContent = r.ok ? `Grouped ${done.files} files into ${done.groups} models.` : (done.detail || 'Could not group them.');
+});
 $('#f-saved').addEventListener('change', () => {
   const chosen = savedSearches.find(x => String(x.id) === $('#f-saved').value);
   if (!chosen) return;
@@ -382,7 +399,8 @@ $('#f-saved').addEventListener('change', () => {
 });
 $('#f-save').addEventListener('click', async () => {
   const params = Object.fromEntries(libraryParams());
-  for (const key of ['fits_bed', 'has_notes', 'duplicates_only', 'latest_only', 'failed_before']) if (params[key] === 'true') params[key] = true;
+  for (const key of ['fits_bed', 'has_notes', 'duplicates_only', 'latest_only', 'group_families', 'failed_before']) if (params[key] === 'true') params[key] = true;
+  if (!params.group_families) params.group_families = false;
   const name = prompt('Name this search:');
   if (!name) return;
   const res = await jsonRequest('POST', '/api/saved-searches', { name, params });
@@ -423,7 +441,9 @@ $('#bulk-action').addEventListener('change', updateBulkInputs);
 $('#bulk-none').addEventListener('click', () => { bulk.picked.clear(); updateBulkBar(); });
 $('#bulk-page').addEventListener('click', () => { $$('#grid .card').forEach(c => bulk.picked.add(parseInt(c.dataset.id))); updateBulkBar(); });
 $('#bulk-all').addEventListener('click', async () => {
-  const res = await fetch(`/api/library/models?${libraryParams()}&limit=5000`);
+  const params = libraryParams();
+  params.delete('group_families');       // every file, not one per model
+  const res = await fetch(`/api/library/models?${params}&limit=5000`);
   if (!res.ok) { $('#bulk-status').textContent = await sourceErrorText(res); return; }
   (await res.json()).forEach(m => bulk.picked.add(m.id));
   updateBulkBar();
@@ -441,6 +461,15 @@ $('#grid').addEventListener('click', (e) => {
 $('#bulk-apply').addEventListener('click', async () => {
   const action = $('#bulk-action').value;
   if (!bulk.picked.size) { $('#bulk-status').textContent = 'Select some models first.'; return; }
+  if (action === 'group') {
+    if (bulk.picked.size < 2) { $('#bulk-status').textContent = 'Select at least two files.'; return; }
+    const name = prompt(`Combine ${bulk.picked.size} files into one model. Name it (optional):`);
+    if (name === null) return;
+    const r = await jsonRequest('POST', '/api/families', { model_ids: [...bulk.picked], name: name.trim() || undefined });
+    $('#bulk-status').textContent = r.ok ? 'Combined. They now show as one card.' : await sourceErrorText(r);
+    if (r.ok) { bulk.picked.clear(); loadModels(); }
+    return;
+  }
   const body = { action, ids: [...bulk.picked] };
   if (['add_tag', 'remove_tag', 'set_designer', 'set_license'].includes(action)) body.value = $('#bulk-text').value;
   if (['add_collection', 'remove_collection', 'add_project', 'remove_project'].includes(action)) body.value = parseInt($('#bulk-choice').value);
@@ -487,7 +516,8 @@ function libraryCard(m) {
   card.innerHTML = `
     ${thumb ? `<img src="${thumb}" loading="lazy" alt="">` : `<div style="height:120px;display:flex;align-items:center;justify-content:center;color:#666">${esc(m.extension)}</div>`}
     <div class="meta">
-      <div class="fname" title="${esc(m.filename)}">${favoriteIds.has(m.id) ? '<span class="fav-badge" title="Starred">&#9733;</span>' : ''}${esc(m.filename)}</div>
+      <div class="fname" title="${esc(m.filename)}">${favoriteIds.has(m.id) ? '<span class="fav-badge" title="Starred">&#9733;</span>' : ''}${esc(m.group_files > 1 && m.group_name ? m.group_name : m.filename)}</div>
+      ${m.group_files > 1 ? `<div class="group-badge" title="Grouped as one model">${m.group_files} files</div>` : ''}
       <div class="tags">${esc((m.tags || []).map(t => t.name).join(', '))}</div>
       ${m.print_count ? `<div class="printed-badge" title="Last printed ${esc(String(m.last_printed_at || '').slice(0, 10))}">&#10003; printed${m.print_count > 1 ? ` x${m.print_count}` : ''}</div>` : ''}
     </div>`;
@@ -801,7 +831,7 @@ function renderPrintSettings(model) {
   };
 }
 
-// ---------- Versions of a model ----------
+// ---------- Files grouped as one model (its parts, or its versions) ----------
 async function renderVersions(model) {
   const panel = $('#model-versions-panel');
   const fam = model.family;
@@ -810,18 +840,18 @@ async function renderVersions(model) {
   if (res.ok) suggestions = (await res.json()).suggestions;
   if (!currentModel || currentModel.id !== model.id) return;
   panel.innerHTML = `
-    <h3>Versions</h3>
+    <h3>Files of this model</h3>
     ${fam ? `
-      <div class="muted">${fam.name ? esc(fam.name) : 'This model has other versions'}</div>
+      <div class="muted">${fam.name ? esc(fam.name) + ': ' : ''}these files are one model (its parts, or versions of it) and show as one card in the library.</div>
       <ul class="link-list">${fam.members.map(m => `
         <li data-id="${m.id}">
           ${m.id === model.id ? `<b>${esc(m.filename)}</b>` : `<a href="#/model/${m.id}">${esc(m.filename)}</a>`}
-          <input class="version-label" value="${esc(m.version_label || '')}" placeholder="label (v2...)" maxlength="40" aria-label="Version label">
+          <input class="version-label" value="${esc(m.version_label || '')}" placeholder="label (figure, base, v2...)" maxlength="40" aria-label="Label">
           ${m.id === model.id ? '<button class="version-leave">Leave group</button>' : ''}
-        </li>`).join('')}</ul>` : '<p class="muted">Not grouped with other versions.</p>'}
+        </li>`).join('')}</ul>` : '<p class="muted">Not grouped with other files. To combine files into one model, use Select in the library and choose "Combine into one model", or "Group files by folder".</p>'}
     ${suggestions.length ? `<div class="muted">Looks like another version:</div>
       <ul class="link-list">${suggestions.map(s => `<li><a href="#/model/${s.id}">${esc(s.filename)}</a> <span class="muted">${s.same_shape ? 'same shape' : 'similar name'}</span>
-        <button class="version-join" data-id="${s.id}">Group with this model</button></li>`).join('')}</ul>` : ''}
+        <button class="version-join" data-id="${s.id}">Group with this file</button></li>`).join('')}</ul>` : ''}
     <span id="versions-status" class="muted"></span>`;
   $$('#model-versions-panel .version-join').forEach(btn => btn.onclick = async () => {
     const r = await jsonRequest('POST', '/api/families', { model_ids: [model.id, parseInt(btn.dataset.id)] });
@@ -1117,7 +1147,7 @@ function renderModelFacts(m) {
     ${m.ai_description ? `<p class="model-desc">${esc(m.ai_description)}</p>` : ''}
     <div class="row"><label>Print status <select id="model-known" ${currentUser.role === 'viewer' ? 'disabled' : ''}><option value="">not judged yet</option>
         ${[['known_good', 'known good'], ['needs_test', 'needs a test'], ['failed', 'failed'], ['archived', 'archived']].map(([v, t]) => `<option value="${v}" ${m.known_status === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
-      ${m.family_id ? `<label class="inline-check"><input type="checkbox" id="model-recommended" ${m.recommended ? 'checked' : ''} ${currentUser.role === 'viewer' ? 'disabled' : ''}> the version to print</label>` : ''}
+      ${m.family_id ? `<label class="inline-check"><input type="checkbox" id="model-recommended" ${m.recommended ? 'checked' : ''} ${currentUser.role === 'viewer' ? 'disabled' : ''}> the main file (shown on the card, printed first)</label>` : ''}
       <span id="model-known-msg" class="muted">A print that works marks a version known good by itself.</span></div>
     <div class="row"><a class="button-link" href="/api/library/models/${m.id}/file" download>Download file</a></div>`;
   $('#model-known').onchange = async (e) => {

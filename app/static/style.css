@@ -266,6 +266,7 @@ button.danger { color: #e0645a; border-color: #e0645a; }
 
 /* ---------- Print history, duplicates, backup ---------- */
 .printed-badge { font-size: 11px; color: #5cc08a; margin-top: 2px; }
+.group-badge { font-size: 11px; color: #8ab4f8; margin-top: 2px; }
 .print-row { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 .print-main { flex: 1 1 200px; min-width: 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
 .print-main > div { flex-basis: 100%; }
@@ -310,6 +311,7 @@ body.not-admin .admin-only { display: none !important; }
 .card.selected { outline: 2px solid var(--accent); }
 body .card { position: relative; }
 #bulk-bar { position: sticky; top: 0; z-index: 10; }
+.bulk-bar.hidden { display: none; }
 .fil-history-row td { background: var(--panel); }
 
 /* ---------- Versions, sharing, labels, 3D tools ---------- */

@@ -39,8 +39,18 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Date>2026-10-12</Date>
+  <Date>2026-12-03</Date>
   <Changes>
+### 2.32.0
+One model, one card: files that belong to one model (a figure and its
+diorama, the 3MF and the STLs) can be grouped so the library shows them as a
+single card with a "4 files" badge. Group files by folder (Filters) does it
+for every folder at once, and Combine into one model (Select) does it by hand.
+The file marked as the main one is shown on the card. One card per model is on
+by default and can be turned off in Filters. Security: changing a password or
+signing out everywhere ends the login's other sessions, and the login limit can use the
+address a reverse proxy reports (Trust Proxy Headers).
+
 ### 2.31.0
 Invoices: make one from an order, with the customer's payment terms, standing
 discount, line discounts and tax; download it as a PDF; record payments in
