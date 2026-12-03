@@ -117,14 +117,14 @@ def one_per_family(conds: list):
     else a 3MF, else the oldest. It picks among the rows the other conditions let through, so a search that only
     matches one file of a group still finds the group."""
     rank = func.row_number().over(
-        partition_by=func.coalesce(Model3D.family_id, -Model3D.id),
+        partition_by=Model3D.family_id,
         order_by=[case((Model3D.recommended.is_(True), 0), else_=1), case((Model3D.thumbnail_path.is_(None), 1), else_=0),
                   case((Model3D.extension == ".3mf", 0), else_=1), Model3D.id]).label("rank")
-    inner = select(Model3D.id.label("mid"), rank)
+    inner = select(Model3D.id.label("mid"), rank).where(Model3D.family_id.is_not(None))   # ungrouped files need no ranking
     for c in conds:
         inner = inner.where(c)
     inner = inner.subquery()
-    return Model3D.id.in_(select(inner.c.mid).where(inner.c.rank == 1))
+    return or_(Model3D.family_id.is_(None), Model3D.id.in_(select(inner.c.mid).where(inner.c.rank == 1)))
 
 
 def order_by(sort: Optional[str]):

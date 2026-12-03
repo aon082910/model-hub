@@ -1,11 +1,14 @@
 """Several files that are one model (a figure and its diorama, the 3MF and the STLs) shown as one card in the library."""
 import os
+import shutil
 import uuid
 
 import pytest
 
 
 def _stl(n, z=0):
+    # a corner no other test uses, so no file here is ever a duplicate of another test's file
+    n = f"{n}.{uuid.uuid4().int % 99991:05d}"
     return (f"solid t\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 {z}\n  vertex {n} 0 {z}\n  vertex 0 {n} {z}\n endloop\nendfacet\nendsolid t\n").encode()
 
 
@@ -36,6 +39,8 @@ def model_folder(authed, library_path):
     yield tag, f"Dragon {tag}", [ids[n] for n in names], ids[f"lone_{tag}.stl"]
     for mid in ids.values():
         authed.delete(f"/api/library/models/{mid}")
+    shutil.rmtree(folder, ignore_errors=True)       # the files too, or a later scan in another test finds them again
+    os.remove(lone)
 
 
 def test_a_folder_of_files_becomes_one_card(authed, model_folder):
@@ -82,7 +87,8 @@ def test_running_it_again_adds_new_files_and_keeps_the_name(authed, model_folder
     authed.post("/api/families/by-folder", json={"folders": [folder]})
     fam = authed.get(f"/api/library/models/{ids[0]}/full").json()["family"]
     authed.patch(f"/api/families/{fam['id']}", json={"name": "My dragon"})
-    with open(os.path.join(library_path, folder, f"extra_{tag}.stl"), "wb") as f:
+    extra_path = os.path.join(library_path, folder, f"extra_{tag}.stl")
+    with open(extra_path, "wb") as f:
         f.write(_stl(61 + int(tag[:2], 16) % 5, z=7))
     authed.post("/api/library/scan")
     extra = _models(authed, q=f"extra_{tag}")[0][0]["id"]
@@ -92,6 +98,7 @@ def test_running_it_again_adds_new_files_and_keeps_the_name(authed, model_folder
         assert fam["name"] == "My dragon" and len(fam["members"]) == 5
     finally:
         authed.delete(f"/api/library/models/{extra}")
+        os.remove(extra_path)
 
 
 def test_a_file_grouped_with_another_folder_is_left_alone(authed, model_folder):
