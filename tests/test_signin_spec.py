@@ -1,4 +1,4 @@
-"""Model Hub on the AoN Sign-In Spec 1.0.1: old hashes, reset-password, the cross-site check, proxies, retired settings,
+"""Model Hub on the AoN Sign-In Spec 1.0.2: old hashes, reset-password, the cross-site check, proxies, retired settings,
 and the paths that work without a browser sign-in. The shared conformance cases run from app/aon_signin."""
 import base64
 import hashlib
