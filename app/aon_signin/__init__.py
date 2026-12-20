@@ -21,7 +21,7 @@ from .passwords import (
 from .session import SESSION_MAX_AGE, hash_token, new_token, session_cookie, session_cookie_header
 from .setup_code import CROCKFORD, MAX_SETUP_TRIES, SetupBusyError, SetupCode, display_code, normalize_code
 
-SPEC_VERSION = "1.0.1"
+SPEC_VERSION = "1.0.2"
 
 __all__ = [
     "ARGON_MEMORY", "ARGON_THREADS", "ARGON_TIME", "CROCKFORD", "FORWARDING_HEADERS", "Limiter",

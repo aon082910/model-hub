@@ -1,4 +1,4 @@
-"""Who may use Model Hub, on the AoN Sign-In Spec 1.0.1 (vendored module: app/aon_signin).
+"""Who may use Model Hub, on the AoN Sign-In Spec 1.0.2 (vendored module: app/aon_signin).
 
 * **The administrator** is the first account. Its name is the setting `auth_username`, filled once from
   `AUTH_USERNAME` (default `aon0829`, S-ACCT-1); its password hash is the setting `auth_password_hash`.
