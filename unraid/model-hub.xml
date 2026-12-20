@@ -41,6 +41,9 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-20</Date>
   <Changes>
+### 3.0.1
+AoN Sign-In 1.0.2: a request from a trusted proxy that carries a forwarding header but no usable X-Forwarded-For is no longer treated as local. This only matters if Trusted proxies is set. No setting changes.
+
 ### 3.0.0
 Sign-in moves to the AoN Sign-In Spec 1.0.1. No password ships with the app:
 the administrator (Admin Username, default aon0829) sets the first password
