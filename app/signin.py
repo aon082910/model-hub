@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app import activity
@@ -249,7 +250,13 @@ def _make_account(session: Session, username: str, source: str, role: str, exter
     row = AppUser(username=username[:120], password_hash="!" + secrets.token_hex(16), role=role, source=source,
                   external_id=external_id)        # no password hash can match "!..." (S-OIDC-8, S-ACCT-2)
     session.add(row)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # Two first sign-ins of the same person at once, or the administrator added the name meanwhile: the database
+        # refused the second row. The next sign-in finds the account that won.
+        session.rollback()
+        raise SignInError("Your account was just made by another sign-in. Sign in again")
     session.refresh(row)
     audit(session, username, f"Account made on first {source} sign-in as {role}")
     return row

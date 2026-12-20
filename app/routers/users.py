@@ -2,6 +2,7 @@
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app import activity
@@ -40,6 +41,12 @@ def _password(value) -> str:
 SOURCES = ("local", "oidc", "ldap")
 
 
+def _taken(session: Session, username: str) -> bool:
+    """Names are compared without case: "Casey" and "casey" would be two logins a person cannot tell apart."""
+    admin = (get_setting(session, "auth_username") or "").lower()
+    return username.lower() == admin or any(u.lower() == username.lower() for u in session.exec(select(AppUser.username)).all())
+
+
 @router.get("")
 def list_users(session: Session = Depends(get_session)):
     admin = get_setting(session, "auth_username")
@@ -53,10 +60,8 @@ def create_user(payload: dict, request: Request, session: Session = Depends(get_
     if not isinstance(username, str) or not _NAME.fullmatch(username.strip()):
         raise HTTPException(400, "The user name must be 1-40 letters, numbers or . _ @ - (starting with a letter or number)")
     username = username.strip()
-    admin = (get_setting(session, "auth_username") or "").lower()
-    taken = {u.lower() for u in session.exec(select(AppUser.username)).all()} | {admin}
-    if username.lower() in taken:
-        raise HTTPException(409, "That user name is taken")
+    if _taken(session, username):
+        raise HTTPException(409, f"There is already a login called {username}")
     if len(session.exec(select(AppUser.id)).all()) >= MAX_USERS:
         raise HTTPException(400, f"At most {MAX_USERS} extra users")
     source = payload.get("source") or "local"
@@ -70,7 +75,13 @@ def create_user(payload: dict, request: Request, session: Session = Depends(get_
         password_hash = "!" + secrets.token_hex(16)
     user = AppUser(username=username, password_hash=password_hash, role=_role(payload.get("role", "member")), source=source)
     session.add(user)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # Two adds of the same name at once (a double click): both passed the check above, the database refused the
+        # second. Same answer as the check, not a server error.
+        session.rollback()
+        raise HTTPException(409, f"There is already a login called {username}")
     session.refresh(user)
     activity.record(session, activity.actor_of(request), "user", f"Added the {user.role} login {user.username}")
     return _json(user)
