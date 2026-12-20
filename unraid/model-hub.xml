@@ -41,6 +41,21 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-20</Date>
   <Changes>
+### 3.1.0
+Sign-in moves to the AoN Sign-In Spec 2.0.0. Existing accounts, passwords
+and two-step codes keep working. Single sign-on (OIDC) now uses PKCE, checks
+the provider's id_token and ties each login to the provider account (issuer
+and subject), not the name; the redirect address is a setting (callback address
+under Single sign-on), filled in once from the old public URL. Single sign-on users skip
+Model-Hub's own two-step code (the provider does that). Two-step sign-in asks
+for the code on a second screen, accepts each code only once, and gives ten
+stronger backup codes; old backup codes still work until you make a new set.
+Turning two-step sign-in off needs your password and a code. LDAP no longer
+creates accounts by itself unless you turn that on. New optional setting
+Proxy Sign-in Header (AUTH_PROXY_HEADER), read only from Trusted Proxies.
+If AUTH_PASSWORD is still set and equals the admin password, that password
+is cleared and a new setup code is logged.
+
 ### 3.0.1
 AoN Sign-In 1.0.2: a request from a trusted proxy that carries a forwarding header but no usable X-Forwarded-For is no longer treated as local. This only matters if Trusted proxies is set. No setting changes.
 
