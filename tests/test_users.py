@@ -63,6 +63,33 @@ def test_names_cannot_collide_with_each_other_or_the_administrator(authed):
     assert authed.post("/api/users", json={"username": admin.upper(), "password": PASSWORD}).status_code == 409
 
 
+def test_adding_a_taken_name_says_so_and_never_fails_with_a_server_error(authed, monkeypatch):
+    _new_user(authed, "josephpritt20")
+    for name, source in (("josephpritt20", "oidc"), ("JosephPritt20", "local"), ("josephpritt20", "ldap")):
+        r = authed.post("/api/users", json={"username": name, "password": PASSWORD, "source": source})
+        assert r.status_code == 409 and "already a login called" in r.json()["detail"], r.text
+    # A double click: both requests pass the name check before either row is written. The database refuses the second
+    # row; that must come back as the same 409, not a 500.
+    from app.routers import users
+    monkeypatch.setattr(users, "_taken", lambda session, username: False)
+    r = authed.post("/api/users", json={"username": "josephpritt20", "source": "oidc"})
+    assert r.status_code == 409 and "already a login called josephpritt20" in r.json()["detail"], r.text
+    assert [u["username"] for u in authed.get("/api/users").json()["users"]] == ["josephpritt20"]
+    assert _new_user(authed, "another")["username"] == "another"         # the session is usable after the refused insert
+
+
+def test_a_first_sign_in_that_loses_a_race_gets_a_clear_message(authed):
+    from sqlmodel import Session
+    from app import signin
+    from app.db import engine
+    _new_user(authed, "racer")
+    with Session(engine) as session:
+        with pytest.raises(signin.SignInError, match="Sign in again"):
+            signin._make_account(session, "racer", "oidc", "member", external_id="https://idp|racer")
+        assert signin._make_account(session, "racer2", "oidc", "member", external_id="https://idp|racer2").username == "racer2"
+    assert sorted(u["username"] for u in authed.get("/api/users").json()["users"]) == ["racer", "racer2"]
+
+
 def test_a_member_signs_in_and_uses_the_library_but_not_the_administration(authed):
     _new_user(authed, "memberone")
     member = _sign_in("memberone")

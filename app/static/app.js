@@ -6199,12 +6199,21 @@ async function loadUsers() {
 }
 
 $('#add-user-btn').addEventListener('click', async () => {
-  const res = await jsonRequest('POST', '/api/users', {
-    username: $('#new-user-name').value.trim(), password: $('#new-user-password').value, role: $('#new-user-role').value,
-    source: $('#new-user-source').value,
-  });
-  $('#users-status').textContent = res.ok ? 'Added.' : await sourceErrorText(res);
-  if (res.ok) { $('#new-user-name').value = ''; $('#new-user-password').value = ''; loadUsers(); }
+  const btn = $('#add-user-btn');
+  if (btn.disabled) return;
+  btn.disabled = true;                  // one add per click: a double click no longer sends the same person twice
+  try {
+    const res = await jsonRequest('POST', '/api/users', {
+      username: $('#new-user-name').value.trim(), password: $('#new-user-password').value, role: $('#new-user-role').value,
+      source: $('#new-user-source').value,
+    });
+    $('#users-status').textContent = res.ok ? 'Added.' : await sourceErrorText(res);
+    if (res.ok) { $('#new-user-name').value = ''; $('#new-user-password').value = ''; loadUsers(); }
+  } catch (e) {
+    $('#users-status').textContent = 'Could not add the login: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
 });
 $('#new-user-source').addEventListener('change', () => {
   $('#new-user-password').classList.toggle('hidden', $('#new-user-source').value !== 'local');
