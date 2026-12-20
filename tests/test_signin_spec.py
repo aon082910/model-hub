@@ -89,6 +89,7 @@ def test_legacy_format_is_read_as_pbkdf2():
     assert auth.legacy_to_phc(stored).startswith("$pbkdf2-sha256$200000$")
     assert auth.check_password("some password here", stored) == (True, True)
     assert auth.check_password("another password", stored)[0] is False
+    assert auth.check_password("8charsok", _old_hash("8charsok")) == (True, True)    # 2.x allowed 8; the 12-character rule is for new passwords only
     for other in ("", "!abc123", "$argon2id$broken", "zz:yy"):
         assert auth.verify_password("x", other) is False
     assert auth.verify_password("x", "nothing") is False and isinstance(auth.verify_password("x", stored), bool)
