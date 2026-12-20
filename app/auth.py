@@ -1,21 +1,60 @@
-import hashlib
+"""Who may use Model Hub, on the AoN Sign-In Spec 1.0.1 (vendored module: app/aon_signin).
+
+* **The administrator** is the first account. Its name is the setting `auth_username`, filled once from
+  `AUTH_USERNAME` (default `aon0829`, S-ACCT-1); its password hash is the setting `auth_password_hash`.
+  No password ships with the app (S-ACCT-2). Until the first password is set, the app prints a one-time setup
+  code to its log (never to a page) and the first login needs that code **and** a local request: loopback or
+  private LAN, with no forwarding header from an untrusted peer (S-SETUP-1..9, S-NET-4). cloudflared on the same
+  host makes internet traffic come from 127.0.0.1 or 172.17.x, so a private address alone is never enough.
+  `model-hub reset-password` (in the container) clears it again; the running server notices and logs a new code.
+* **Other logins** (members, viewers, printer logins, and accounts proved by LDAP or single sign-on) are `AppUser` rows.
+* **Passwords** are argon2id (S-PASS-1). Hashes from Model Hub 1.x (PBKDF2-SHA256, `salt_hex:digest_hex`) still verify
+  and are replaced with argon2id at the next sign-in (S-PASS-2, S-PASS-3).
+* **Browser sessions** are random tokens; the database keeps only their SHA-256 (`AuthSession`, S-SESS-1..5).
+  Cookie writes pass the cross-site check (S-CSRF-4, 1, 6, 2) in that order. API tokens, the extension key and the
+  slicer key are separate (S-TOK-1) and skip it (S-CSRF-3).
+* **Client address**: forwarding headers count only from `TRUSTED_PROXIES` (S-NET-1..5). The old
+  `TRUST_PROXY_HEADERS` switch is no longer read.
+"""
 import hmac
+import logging
 import os
 import re
 import secrets
+import sys
+import threading
 import time
-from pathlib import Path
+from base64 import b64encode
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import Request
 from sqlmodel import Session, select
 
+from app.aon_signin import (
+    SESSION_MAX_AGE,
+    Limiter,
+    Proxies,
+    SetupBusyError,
+    SetupCode,
+    check_policy,
+    hash_password as _argon2id,
+    hash_token,
+    limit_key,
+    new_token,
+    session_cookie,
+    verify,
+    verify_dummy,
+)
 from app.config import CONFIG_PATH
 from app.settings_store import get_setting, set_setting
 
+log = logging.getLogger("modelhub.auth")
+
 SESSION_COOKIE = "modelhub_session"
-SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30 days
-SECRET_KEY_PATH = CONFIG_PATH / "secret.key"
+SESSION_TTL_SECONDS = SESSION_MAX_AGE  # 30 days (S-SESS-4)
+SECRET_KEY_PATH = CONFIG_PATH / "secret.key"   # signs time-limited download links (signed_links.py); not used for sessions
+DEFAULT_ADMIN = "aon0829"
 
 # Paths reachable with no session at all -- health checks, the login/setup API
 # itself, static assets needed to render the login page, and the browser
@@ -54,114 +93,178 @@ def _secret_key() -> bytes:
     return key
 
 
+# ---------------------------------------------------------------- client address and proxies (S-NET-*)
+def _parse_proxies(text: str) -> Proxies:
+    proxies, bad = Proxies.parse(text)
+    for entry in bad:
+        log.warning("TRUSTED_PROXIES: ignored %r (not an IP address or CIDR)", entry)
+    return proxies
+
+
+PROXIES = _parse_proxies(os.environ.get("TRUSTED_PROXIES", ""))
+CORS_ORIGINS = tuple(o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip())
+
+
+def peer(request: Request) -> str:
+    """The socket peer. uvicorn must run with --no-proxy-headers, or it rewrites this from X-Forwarded-For."""
+    return request.client.host if request.client else ""
+
+
 def client_ip(request: Request) -> str:
-    """The caller's address for login limits and the audit log. Behind a reverse proxy every request
-    comes from the proxy, so set TRUST_PROXY_HEADERS=true to use the address the proxy reports
-    (the last X-Forwarded-For entry, which is the one the proxy itself added)."""
+    """The caller's address for login limits and the sign-in record (S-NET-3)."""
+    return PROXIES.client(peer(request), request.headers)[0] or "unknown"
+
+
+def is_local(request: Request) -> bool:
+    """Loopback, private or link-local, with no forwarding header from an untrusted peer (S-NET-4)."""
+    return PROXIES.client(peer(request), request.headers)[1]
+
+
+def is_https(request: Request) -> bool:
+    """TLS on the connection, or X-Forwarded-Proto: https from a trusted proxy (S-SESS-2)."""
+    return PROXIES.is_https(peer(request), request.headers, request.url.scheme == "https")
+
+
+def check_write(request: Request) -> bool:
+    """The cross-site check for a write made with the session cookie (S-CSRF-4, 1, 6, 2, in that order)."""
+    return PROXIES.check_write(request.method, request.headers.get("host", ""), peer(request), request.headers, CORS_ORIGINS)
+
+
+def warn_retired_settings() -> None:
+    """Say so in the log when the template still sets variables this version no longer reads."""
+    if os.environ.get("AUTH_PASSWORD"):
+        log.warning("AUTH_PASSWORD is no longer read. An administrator password made from it earlier still works. "
+                    "Remove the variable from the container template: it keeps the password in plain text.")
     if os.environ.get("TRUST_PROXY_HEADERS", "").lower() in ("1", "true", "yes"):
-        forwarded = request.headers.get("x-forwarded-for", "")
-        if forwarded:
-            return forwarded.split(",")[-1].strip() or "unknown"
-    return request.client.host if request.client else "unknown"
+        log.warning("TRUST_PROXY_HEADERS is no longer read. Put your reverse proxy's address in TRUSTED_PROXIES "
+                    "(for example 172.17.0.1 for a proxy or Cloudflare tunnel on the Docker bridge). Until then the proxy's "
+                    "own address is used for login limits and every request through it counts as not local.")
 
 
-def hash_password(password: str, salt: bytes = None) -> str:
-    salt = salt or secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
-    return salt.hex() + ":" + digest.hex()
+# ---------------------------------------------------------------- passwords (S-PASS-*)
+_LEGACY = re.compile(r"^((?:[0-9a-f]{2})+):([0-9a-f]{64})$")
+
+
+def legacy_to_phc(stored: str) -> str:
+    """Model Hub 1.x stored PBKDF2-SHA256, 200000 rounds, as `salt_hex:digest_hex`. Return it in the PHC form the
+    module reads (`$pbkdf2-sha256$200000$<salt>$<key>`, S-PASS-2). Other text (argon2id, `!...` for LDAP and single
+    sign-on accounts) is returned as is."""
+    m = _LEGACY.match(stored or "")
+    if not m:
+        return stored or ""
+    b64 = lambda h: b64encode(bytes.fromhex(h)).decode("ascii").rstrip("=")
+    return f"$pbkdf2-sha256$200000${b64(m.group(1))}${b64(m.group(2))}"
+
+
+def hash_password(password: str) -> str:
+    """argon2id for every new password (S-PASS-1)."""
+    return _argon2id(password)
+
+
+def check_password(password: str, stored: str) -> tuple:
+    """(ok, needs_rehash) for any stored format, Model Hub 1.x PBKDF2 included."""
+    if not isinstance(password, str) or not stored:
+        return False, False
+    return verify(password, legacy_to_phc(stored))
 
 
 def verify_password(password: str, stored: str) -> bool:
-    try:
-        salt_hex, digest_hex = stored.split(":")
-    except ValueError:
-        return False
-    salt = bytes.fromhex(salt_hex)
-    expected = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
-    return hmac.compare_digest(expected.hex(), digest_hex)
+    """True only for the right password. Returns a bool, never the (ok, rehash) pair, so `if verify_password(...)` is safe."""
+    return bool(check_password(password, stored)[0])
 
 
-def session_stamp(session: Session, username: str) -> str:
-    """Changes whenever this login's password changes or the administrator signs everyone out.
-    A session token carries the stamp it was issued with, so changing either invalidates old tokens."""
-    if username == get_setting(session, "auth_username"):
-        credential = get_setting(session, "auth_password_hash") or ""
-    else:
-        from app.models import AppUser
-        row = session.exec(select(AppUser).where(AppUser.username == username)).first()
-        credential = (row.password_hash or "") if row else ""
-    epoch = get_setting(session, "session_epoch") or "0"
-    return hashlib.sha256(f"{credential}|{epoch}".encode()).hexdigest()[:20]
+def password_problem(password) -> Optional[str]:
+    """Why this cannot be a new password (S-PASS-4: 12 to 256 bytes, no other rules), or None."""
+    if not isinstance(password, str):
+        return "The password must be text"
+    why = check_policy(password)
+    return f"The password is not allowed: {why}" if why else None
 
 
-def sign_out_everyone(session: Session) -> None:
-    set_setting(session, "session_epoch", secrets.token_hex(8))
+# ---------------------------------------------------------------- the administrator account and its first login (S-ACCT-*, S-SETUP-*)
+def admin_name(session: Session) -> str:
+    return get_setting(session, "auth_username") or ""
 
 
-def make_session_token(username: str, stamp: str = "") -> str:
-    expiry = int(time.time()) + SESSION_TTL_SECONDS
-    payload = f"{username}:{expiry}:{stamp}"
-    sig = hmac.new(_secret_key(), payload.encode(), hashlib.sha256).hexdigest()
-    return f"{payload}:{sig}"
-
-
-def verify_session_token(token: str):
-    """(username, stamp) for a genuine, unexpired token, else None. Tokens from before stamps existed fail to parse."""
-    try:
-        username, expiry, stamp, sig = token.rsplit(":", 3)
-        expired = int(expiry) < time.time()
-    except ValueError:
-        return None
-    payload = f"{username}:{expiry}:{stamp}"
-    expected = hmac.new(_secret_key(), payload.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig) or expired:
-        return None
-    return username, stamp
-
-
-LOGIN_MAX_ATTEMPTS = 5
-LOGIN_WINDOW_SECONDS = 15 * 60
-
-# In-memory only -- fine for a single-container app with no shared state across
-# instances. Keyed by client IP so one attacker can't lock out the real admin,
-# and cleared on a successful login so a legitimate user who fumbles a few times
-# isn't stuck waiting out the window.
-_login_attempts: dict[str, list[float]] = {}
-
-
-def check_login_rate_limit(key: str) -> int | None:
-    """Returns seconds to wait if the key is currently rate-limited, else None."""
-    now = time.time()
-    attempts = [t for t in _login_attempts.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
-    _login_attempts[key] = attempts
-    if len(attempts) >= LOGIN_MAX_ATTEMPTS:
-        return max(1, int(LOGIN_WINDOW_SECONDS - (now - attempts[0])))
-    return None
-
-
-def record_failed_login(key: str):
-    _login_attempts.setdefault(key, []).append(time.time())
-
-
-def clear_login_attempts(key: str):
-    _login_attempts.pop(key, None)
+def needs_claim(session: Session) -> bool:
+    """True while the administrator has no password (S-SETUP-1). Read from the database every time (S-SETUP-7)."""
+    return not get_setting(session, "auth_password_hash")
 
 
 def is_configured(session: Session) -> bool:
-    return get_setting(session, "auth_password_hash") is not None
+    return not needs_claim(session)
 
 
-def bootstrap_from_env(session: Session):
-    """If AUTH_USERNAME/AUTH_PASSWORD env vars are set and no account exists yet,
-    create it automatically -- lets an Unraid template set credentials at deploy time
-    without a manual setup step."""
-    if is_configured(session):
-        return
-    env_user = os.environ.get("AUTH_USERNAME")
-    env_pass = os.environ.get("AUTH_PASSWORD")
-    if env_user and env_pass:
-        set_setting(session, "auth_username", env_user)
-        set_setting(session, "auth_password_hash", hash_password(env_pass))
+def seed_admin(session: Session) -> None:
+    """Name the first account once, from AUTH_USERNAME (default aon0829). A name already stored is never changed."""
+    wanted = (os.environ.get("AUTH_USERNAME") or "").strip() or DEFAULT_ADMIN
+    stored = admin_name(session)
+    if not stored:
+        set_setting(session, "auth_username", wanted)
+    elif os.environ.get("AUTH_USERNAME") and stored != wanted:
+        log.warning("AUTH_USERNAME is %r but the administrator account is already called %r; the stored name is kept.", wanted, stored)
+
+
+def announce_setup_code(code: str) -> None:
+    """Write a new setup code to the container log (S-SETUP-3). Not through `logging`: Model Hub keeps its log lines in
+    memory to show in Settings, and the code must never reach a page. Looked up at call time so tests can capture it (S-SETUP-8)."""
+    line = "=" * 64
+    when = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    print(f"{line}\n{when} Model Hub first-login setup code: {code}\n"
+          "Open Model Hub from your home network (not through a tunnel or proxy) and enter it to set the\n"
+          f"administrator's password. A new code is printed after 5 wrong tries or a restart.\n{line}",
+          file=sys.__stderr__, flush=True)
+
+
+SETUP = SetupCode(lambda code: announce_setup_code(code), start=False)
+_claim_lock = threading.Lock()
+
+
+def ensure_setup(session: Session) -> bool:
+    """Make and log a setup code if the administrator has no password and none is waiting (S-SETUP-7). Returns needs_claim()."""
+    unclaimed = needs_claim(session)
+    if unclaimed:
+        SETUP.ensure()
+    return unclaimed
+
+
+class ClaimError(ValueError):
+    """The first password was refused (rules, repeat field, already set). Not a wrong setup code."""
+
+
+def claim(session: Session, code: str, password: str, repeat: str) -> bool:
+    """Set the administrator's first password with the setup code (S-SETUP-9). True when claimed, False for a wrong code
+    (count it in the limiter). Raises ClaimError when the password is refused (the code stays valid) and SetupBusyError
+    while another claim runs (neither is a wrong try)."""
+
+    def save() -> None:
+        why = password_problem(password)
+        if why:
+            raise ClaimError(why)
+        if password != repeat:
+            raise ClaimError("The two passwords are not the same")
+        new_hash = hash_password(password)
+        with _claim_lock:
+            if not needs_claim(session):
+                raise ClaimError("The password is already set. Sign in instead")
+            set_setting(session, "auth_password_hash", new_hash)
+
+    return SETUP.use(str(code or ""), save)
+
+
+def reset_admin_password(session: Session) -> dict:
+    """`model-hub reset-password` (S-SETUP-7): clear the administrator's password, end all of its sessions and take its
+    second step away (someone who can run commands in the container can read its database anyway). The running server
+    notices and logs a new setup code."""
+    from app.models import UserSecurity
+    name = admin_name(session)
+    set_setting(session, "auth_password_hash", "")
+    ended = end_user_sessions(session, name) if name else 0
+    second = session.exec(select(UserSecurity).where(UserSecurity.username == name)).first() if name else None
+    if second:
+        session.delete(second)
+        session.commit()
+    return {"username": name, "sessions_ended": ended, "second_step_removed": bool(second)}
 
 
 def ensure_extension_api_key(session: Session) -> str:
@@ -170,6 +273,111 @@ def ensure_extension_api_key(session: Session) -> str:
         key = secrets.token_urlsafe(24)
         set_setting(session, "extension_api_key", key)
     return key
+
+
+# ---------------------------------------------------------------- signing in
+def authenticate(session: Session, username: str, password: str) -> Optional[str]:
+    """"admin" or "member" when this is the administrator's or a local login's right password, else None.
+    An unknown name costs the same time (S-PASS-5). Old hash formats are replaced with argon2id (S-PASS-3)."""
+    from app.models import AppUser
+    if not isinstance(username, str) or not isinstance(password, str):
+        return None
+    admin, admin_hash = admin_name(session), get_setting(session, "auth_password_hash") or ""
+    if admin and admin_hash and username == admin:
+        ok, rehash = check_password(password, admin_hash)
+        if ok and rehash:
+            with _claim_lock:
+                if get_setting(session, "auth_password_hash") == admin_hash:
+                    set_setting(session, "auth_password_hash", hash_password(password))
+                    log.info("Password hash of %s upgraded to argon2id", admin)
+        return "admin" if ok else None
+    row = session.exec(select(AppUser).where(AppUser.username == username)).first() if username else None
+    if row and (row.source or "local") == "local" and row.password_hash:
+        ok, rehash = check_password(password, row.password_hash)
+        if ok and rehash:
+            row.password_hash = hash_password(password)
+            session.add(row)
+            session.commit()
+            log.info("Password hash of %s upgraded to argon2id", row.username)
+        return "member" if ok else None
+    verify_dummy(password)
+    return None
+
+
+# Failed sign-in and setup tries: 10 in 15 minutes per client address and user name (S-RATE-1, S-RATE-2)
+LIMITER = Limiter(10, 15 * 60)
+LIMIT_WAIT_SECONDS = 15 * 60
+SSO_LIMIT_NAME = "(single sign-on)"
+
+
+def login_key(request: Request, username: str) -> str:
+    return limit_key(client_ip(request), username or "")
+
+
+def reset_login_limits() -> None:
+    """Forget every failed try (tests)."""
+    with LIMITER._lock:
+        LIMITER._hits.clear()
+
+
+# ---------------------------------------------------------------- sessions (S-SESS-*)
+def new_session(session: Session, username: str) -> str:
+    """A new random token at every sign-in (S-SESS-5); only its SHA-256 is stored (S-SESS-3)."""
+    from app.models import AuthSession
+    now = time.time()
+    for old in session.exec(select(AuthSession).where(AuthSession.expires_at < now)).all():
+        session.delete(old)
+    token = new_token()
+    session.add(AuthSession(token_hash=hash_token(token), username=username, expires_at=now + SESSION_TTL_SECONDS))
+    session.commit()
+    return token
+
+
+def session_username(session: Session, token: Optional[str]) -> Optional[str]:
+    from app.models import AuthSession
+    if not token or len(token) > 200:
+        return None
+    row = session.exec(select(AuthSession).where(AuthSession.token_hash == hash_token(token))).first()
+    if not row or row.expires_at < time.time():
+        return None
+    return row.username
+
+
+def end_session(session: Session, token: Optional[str]) -> None:
+    from app.models import AuthSession
+    if not token:
+        return
+    for row in session.exec(select(AuthSession).where(AuthSession.token_hash == hash_token(token))).all():
+        session.delete(row)
+    session.commit()
+
+
+def end_user_sessions(session: Session, username: str, keep_token: Optional[str] = None) -> int:
+    """End every session of this login, except the one with keep_token (the one that changed the password, S-SESS-4)."""
+    from app.models import AuthSession
+    keep = hash_token(keep_token) if keep_token else None
+    rows = [r for r in session.exec(select(AuthSession).where(AuthSession.username == username)).all() if r.token_hash != keep]
+    for row in rows:
+        session.delete(row)
+    session.commit()
+    return len(rows)
+
+
+def sign_out_everyone(session: Session) -> None:
+    from app.models import AuthSession
+    for row in session.exec(select(AuthSession)).all():
+        session.delete(row)
+    session.commit()
+
+
+def set_session_cookie(request: Request, response, token: str) -> None:
+    response.set_cookie(**session_cookie(SESSION_COOKIE, token, is_https(request), SESSION_TTL_SECONDS))
+
+
+def clear_session_cookie(request: Request, response) -> None:
+    response.set_cookie(**session_cookie(SESSION_COOKIE, "", is_https(request), 0))
+
+
 
 
 ROLES = ("member", "viewer", "printer")
@@ -244,43 +452,56 @@ def group_reason(user: dict, method: str, path: str):
     return None
 
 
-def current_user(request: Request, session: Session):
-    """Who is making this request: {"username", "role"} with role admin / member / viewer, or
-    "importer" for the browser extension's API key. None when not signed in. Roles are looked up
-    on every request, so deleting a user or changing a role takes effect immediately."""
-    token = request.cookies.get(SESSION_COOKIE)
-    verified = verify_session_token(token) if token else None
-    username = None
-    if verified and hmac.compare_digest(verified[1], session_stamp(session, verified[0])):
-        username = verified[0]
-    if username is not None:
-        if username == get_setting(session, "auth_username"):
-            return {"username": username, "role": "admin"}
-        from app.models import AppUser
-        row = session.exec(select(AppUser).where(AppUser.username == username)).first()
-        if row:
-            return {"username": row.username, "role": row.role if row.role in ROLES else "viewer", **group_info(session, row)}
-    if request.url.path in API_KEY_ALLOWED_PATHS:
+def _header_user(request: Request, session: Session):
+    """A login proved by a header the browser never adds by itself: the extension key, a slicer's X-Api-Key, or a
+    Bearer API token. These skip the cross-site check (S-CSRF-3): a page on another site cannot know them."""
+    path = request.url.path
+    if path in API_KEY_ALLOWED_PATHS:
         api_key = request.headers.get("x-model-hub-api-key")
         stored_key = get_setting(session, "extension_api_key")
         if api_key and stored_key and hmac.compare_digest(api_key, stored_key):
-            return {"username": "extension", "role": "importer"}
-    if request.url.path in VIRTUAL_PRINTER_PATHS and request.headers.get("x-api-key"):
+            return {"username": "extension", "role": "importer", "via": "key"}
+    if path in VIRTUAL_PRINTER_PATHS and request.headers.get("x-api-key"):
         from app import tokens                        # a slicer sends the token as an OctoPrint/Moonraker API key
         row = tokens.lookup(session, request.headers["x-api-key"].strip())
         if row and tokens.SCOPE_ROLES.get(row.scope) in ("member", "viewer"):
-            return {"username": f"token:{row.name}", "role": tokens.SCOPE_ROLES[row.scope]}
+            return {"username": f"token:{row.name}", "role": tokens.SCOPE_ROLES[row.scope], "via": "key"}
     bearer = request.headers.get("authorization", "")
     if bearer.lower().startswith("bearer "):
         from app import tokens
         row = tokens.lookup(session, bearer[7:].strip())
         if row:
             role = tokens.SCOPE_ROLES.get(row.scope)
-            if role == "importer" and request.url.path not in API_KEY_ALLOWED_PATHS:
-                return None
-            if role:
-                return {"username": f"token:{row.name}", "role": role}
+            if role and (role != "importer" or path in API_KEY_ALLOWED_PATHS):
+                return {"username": f"token:{row.name}", "role": role, "via": "key"}
     return None
+
+
+def session_user(session: Session, username: Optional[str]):
+    """{"username", "role", ...} for the login a session belongs to, or None when it is gone. Roles are looked up on
+    every request, so deleting a user or changing a role takes effect at once."""
+    if not username:
+        return None
+    if username == admin_name(session):
+        return {"username": username, "role": "admin"} if is_configured(session) else None
+    from app.models import AppUser
+    row = session.exec(select(AppUser).where(AppUser.username == username)).first()
+    if not row:
+        return None
+    return {"username": row.username, "role": row.role if row.role in ROLES else "viewer", **group_info(session, row)}
+
+
+def current_user(request: Request, session: Session):
+    """Who is making this request: {"username", "role", "via"} with role admin / member / viewer / printer, or
+    "importer" for the browser extension's key. via is "session" for the browser cookie (its writes must pass the
+    cross-site check) and "key" for a header credential. None when not signed in."""
+    found = _header_user(request, session)
+    if found:
+        return found
+    user = session_user(session, session_username(session, request.cookies.get(SESSION_COOKIE)))
+    if user:
+        user["via"] = "session"
+    return user
 
 
 def request_is_authenticated(request: Request, session: Session) -> bool:

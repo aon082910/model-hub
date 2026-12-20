@@ -17,7 +17,7 @@ def clean_users(authed):
     yield
     for u in authed.get("/api/users").json()["users"]:
         authed.delete(f"/api/users/{u['id']}")
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
 
 
 def _new_user(c, name, role="member", password=PASSWORD):
@@ -118,7 +118,7 @@ def test_wrong_logins_are_refused(authed):
     assert c.post("/api/auth/login", json={"username": "nobody-here", "password": PASSWORD}).status_code == 401
     assert c.post("/api/auth/login", json={"username": "", "password": ""}).status_code == 401
     assert c.get("/api/library/models").status_code == 401
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
 
 
 def test_a_password_can_be_reset_by_the_administrator_and_changed_by_the_user(authed):

@@ -40,7 +40,7 @@ def _app():
 
 
 def _fresh():
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
     return TestClient(_app())
 
 
@@ -53,9 +53,9 @@ def _login(c, name, password=PW, code=None):
 
 @pytest.fixture()
 def tidy(authed):
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
     yield
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
     signin._states.clear()
     signin._discovery.clear()
     authed.put("/api/settings", json={k: "" for k in SETTING_KEYS})

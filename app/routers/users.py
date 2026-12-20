@@ -5,7 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlmodel import Session, select
 
 from app import activity
-from app.auth import ROLES, hash_password
+import secrets
+
+from app.auth import ROLES, end_user_sessions, hash_password, password_problem
 from app.db import get_session
 from app.models import AppUser
 from app.settings_store import get_setting
@@ -29,9 +31,13 @@ def _role(value) -> str:
 
 
 def _password(value) -> str:
-    if not isinstance(value, str) or len(value) < 8:
-        raise HTTPException(400, "The password must be at least 8 characters")
+    why = password_problem(value)
+    if why:
+        raise HTTPException(400, why)
     return value
+
+
+SOURCES = ("local", "oidc", "ldap")
 
 
 @router.get("")
@@ -53,8 +59,16 @@ def create_user(payload: dict, request: Request, session: Session = Depends(get_
         raise HTTPException(409, "That user name is taken")
     if len(session.exec(select(AppUser.id)).all()) >= MAX_USERS:
         raise HTTPException(400, f"At most {MAX_USERS} extra users")
-    user = AppUser(username=username, password_hash=hash_password(_password(payload.get("password"))),
-                   role=_role(payload.get("role", "member")))
+    source = payload.get("source") or "local"
+    if source not in SOURCES:
+        raise HTTPException(400, "source must be one of: " + ", ".join(SOURCES))
+    if source == "local":
+        password_hash = hash_password(_password(payload.get("password")))
+    else:
+        # The administrator links a person who signs in with single sign-on or the directory: the account has no
+        # password here ("!..." never matches a hash), and single sign-on binds it to the provider's subject at first use.
+        password_hash = "!" + secrets.token_hex(16)
+    user = AppUser(username=username, password_hash=password_hash, role=_role(payload.get("role", "member")), source=source)
     session.add(user)
     session.commit()
     session.refresh(user)
@@ -81,6 +95,8 @@ def update_user(user_id: int, payload: dict, request: Request, session: Session 
         user.password_hash = hash_password(_password(payload["password"]))
     session.add(user)
     session.commit()
+    if "password" in payload:
+        end_user_sessions(session, user.username)      # a password set by the administrator signs that person out everywhere (S-SESS-4)
     session.refresh(user)
     changes = [x for x, k in (("role to " + user.role, "role"), ("password reset", "password"), ("access group", "group_id")) if k in payload]
     activity.record(session, activity.actor_of(request), "user", f"Changed the login {user.username}: {', '.join(changes) or 'nothing'}")
@@ -100,6 +116,7 @@ def delete_user(user_id: int, request: Request, session: Session = Depends(get_s
     signin.disable_totp(session, name)                # a later login with the same name must not inherit the second step
     session.delete(user)
     session.commit()
+    end_user_sessions(session, name)                  # ...nor its sessions
     activity.record(session, activity.actor_of(request), "user", f"Removed the login {name}")
     return {"status": "deleted"}
 

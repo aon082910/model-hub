@@ -929,11 +929,14 @@
     <h2>People</h2>
     <div class="settings-form">
       <p class="muted">Other logins for this Model Hub. A <b>member</b> can use everything in the library, projects, supplies, wishlist and so on, but not
-        Settings, backups, user management or deleting duplicate files. A <b>viewer</b> can only look. A <b>printer</b> login can look at everything and start, pause, resume and cancel prints, but change nothing else. Your own login is the administrator.</p>
+        Settings, backups, user management or deleting duplicate files. A <b>viewer</b> can only look. A <b>printer</b> login can look at everything and start, pause, resume and cancel prints, but change nothing else. Your own login is the administrator.
+        A login that signs in with <b>single sign-on</b> or the <b>directory</b> has no password here: add it with that choice and the same user name it has there.
+        Single sign-on ties it to that one outside account at its first sign-in.</p>
       <div id="users-list"></div>
       <div class="row">
         <input id="new-user-name" placeholder="User name" autocomplete="off">
-        <input id="new-user-password" type="password" placeholder="Password (8+ characters)" autocomplete="new-password">
+        <select id="new-user-source" aria-label="How they sign in"><option value="local">password here</option><option value="oidc">single sign-on</option><option value="ldap">directory (LDAP)</option></select>
+        <input id="new-user-password" type="password" placeholder="Password (12+ characters)" autocomplete="new-password">
         <select id="new-user-role"><option value="member">member</option><option value="viewer">viewer</option><option value="printer">printer</option></select>
         <button id="add-user-btn">Add</button>
         <span id="users-status" class="muted"></span>
@@ -1042,8 +1045,12 @@
     <div class="modal-content" style="width:340px">
       <h2 id="auth-title">Sign in</h2>
       <div class="settings-form">
+        <p id="auth-setup-help" class="muted hidden">The administrator account has no password yet. The <b>setup code</b> is in the container log
+          (Unraid: Docker, ModelHub, Logs; or <code>docker logs ModelHub</code>). Set the password from your home network.</p>
         <label>Username <input id="auth-username" autocomplete="username"></label>
+        <label id="auth-setup-code-label" class="hidden">Setup code <input id="auth-setup-code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" maxlength="24"></label>
         <label>Password <input id="auth-password" type="password" autocomplete="current-password"></label>
+        <label id="auth-password2-label" class="hidden">Password again <input id="auth-password2" type="password" autocomplete="new-password"></label>
         <label id="auth-code-label" class="hidden">Code from your authenticator app <small>(or a backup code)</small> <input id="login-code" autocomplete="one-time-code" inputmode="numeric" maxlength="12"></label>
         <button id="auth-submit-btn">Sign in</button>
         <button id="auth-sso-btn" type="button" class="hidden">Single sign-on</button>

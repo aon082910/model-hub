@@ -14,7 +14,7 @@ from app.db import init_db, engine
 from app.config import SCAN_INTERVAL_SECONDS
 from app.routers import library, tags, collections, filament, inventory, projects, sources, source_match, discover, wishlist, backup, prints, duplicates, designers, source_updates, users, printers, bulk, saved_searches, families, shares, labels, system, stats, tokens, print_files, activity, library_io, filing_rules, estimates, planner, slots, maintenance, slicer_links, fit, offsite_router, costs, orders, spoolman_router, share_target, creators, storage_router, favorites, profiles, status_page, budgets, sensors_router, analytics, stock_router, attachments_router, datasets_router, virtual_printer, metrics_router, shop_router, quote_router, camera_wall_router, access_router, nfc_router, invoices_router, purchasing_router, queue, settings, ai, slicer, auth_router
 from app.routers import bambu_send
-from app.auth import path_requires_auth, current_user, forbidden_reason, bootstrap_from_env, ensure_extension_api_key
+from app.auth import path_requires_auth, current_user, forbidden_reason, ensure_extension_api_key, ensure_setup, seed_admin, warn_retired_settings, check_write
 
 logging.basicConfig(level=logging.INFO)
 from app import logbuffer
@@ -26,8 +26,10 @@ async def lifespan(app):
     init_db()
     from sqlmodel import Session
     with Session(engine) as session:
-        bootstrap_from_env(session)
+        seed_admin(session)
         ensure_extension_api_key(session)
+        warn_retired_settings()
+        ensure_setup(session)                     # prints the first-login code to the log while the administrator has no password
     tasks = [asyncio.create_task(_background_scan_loop())]
     if not os.environ.get("MODELHUB_DISABLE_SCHEDULER"):          # (tests switch the timers off)
         from app import scheduler
@@ -138,8 +140,12 @@ async def auth_gate(request: Request, call_next):
         from sqlmodel import Session
         with Session(engine) as session:
             user = current_user(request, session)
+            if user is None:
+                ensure_setup(session)             # notices a reset-password run from the command line (S-SETUP-7)
         if user is None:
             return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+        if user.get("via") == "session" and not check_write(request):
+            return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)    # S-CSRF-4, 1, 6, 2
         reason = forbidden_reason(user, request.method, request.url.path)
         if reason:
             return JSONResponse({"detail": reason}, status_code=403)
@@ -206,6 +212,10 @@ def service_worker():
 
 @app.get("/api/health")
 def health():
+    # the container's health check calls this every 30 seconds, so a reset-password run is noticed even with no visitor
+    from sqlmodel import Session
+    with Session(engine) as session:
+        ensure_setup(session)
     return {"status": "ok"}
 
 

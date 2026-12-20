@@ -30,7 +30,7 @@ def _clean_settings(authed):
 
 
 def _login(name, password=PW):
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
     c = TestClient(_app())
     assert c.post("/api/auth/login", json={"username": name, "password": password}).status_code == 200
     return c
