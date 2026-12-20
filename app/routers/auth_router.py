@@ -1,20 +1,26 @@
+"""Sign-in, first login, sign-out, the second step and single sign-on (AoN Sign-In Spec 2.0; see app/auth.py and app/signin.py)."""
+import logging
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlmodel import Session, select
 
 from app import signin
+from app.aon_signin import OIDC_STATE_TTL, SECOND_STEP_TTL, OIDCError, PendingFullError, StepBusyError, StepEndedError, session_cookie
 
 from app.db import get_session
 from app.settings_store import get_setting, set_setting
 from app.auth import (
     admin_name, authenticate, check_write, claim, ensure_setup, ensure_extension_api_key, is_configured, is_local, login_key,
     new_session, end_session, end_user_sessions, sign_out_everyone, set_session_cookie, clear_session_cookie,
-    hash_password, verify_password, password_problem, client_ip as _client_ip,
+    hash_password, verify_password, password_problem, client_ip as _client_ip, is_https,
     ClaimError, SetupBusyError, LIMITER, LIMIT_WAIT_SECONDS, SSO_LIMIT_NAME, SESSION_COOKIE,
 )
 from app.models import AppUser
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+log = logging.getLogger("modelhub.auth")
 
 
 def _too_many() -> HTTPException:
@@ -102,49 +108,130 @@ def login(payload: dict, request: Request, response: Response, session: Session 
         signin.audit(session, username or "unknown", f"Failed sign-in as {signin._clean(username)} from {client}")
         raise HTTPException(401, "Invalid username or password")
     if signin.totp_enabled(session, username):
+        # S-2FA-5: a right password makes no session yet. The sign-in waits (5 minutes) for a code, sent to /login/code;
+        # an older client may send it with the password in this request.
+        try:
+            token = signin.SECOND_STEPS.begin(username)
+        except PendingFullError:
+            raise HTTPException(503, "Too many sign-ins are waiting. Try again in a few minutes.")
         code = payload.get("code")
-        if not code:
-            return JSONResponse(status_code=401, content={"detail": "Enter the code from your authenticator app (or a backup code)", "totp_required": True})
-        if not isinstance(code, str) or not signin.check_second_step(session, username, code):
-            LIMITER.fail(key)
-            signin.audit(session, username, f"Wrong second-step code for {signin._clean(username)} from {client}")
-            return JSONResponse(status_code=401, content={"detail": "That code is not right", "totp_required": True})
+        if isinstance(code, str) and code.strip():
+            return _second_step(request, session, token, code)
+        out = JSONResponse(status_code=401, content={"detail": "Enter the code from your authenticator app (or a backup code)", "totp_required": True})
+        _set_step_cookie(request, out, token)
+        return out
     LIMITER.success(key)
     _start_session(request, response, username, session)
     signin.audit(session, username, f"Signed in from {client}")
     return {"status": "ok"}
 
 
+def _set_step_cookie(request: Request, response, token: str) -> None:
+    response.set_cookie(**session_cookie(signin.STEP_COOKIE, token, is_https(request), SECOND_STEP_TTL))
+
+
+def _clear_cookie(request: Request, response, name: str) -> None:
+    response.set_cookie(**session_cookie(name, "", is_https(request), 0))
+
+
+def _second_step(request: Request, session: Session, token: str, code) -> JSONResponse:
+    """Check a code for a pending second step (S-2FA-5). A right code ends the step and makes the session; a wrong one
+    counts toward the limiter, and after 5 the password is needed again."""
+    client = _client_ip(request)
+    username = signin.SECOND_STEPS.peek(token)
+    if not username:
+        out = JSONResponse(status_code=401, content={"detail": "That sign-in has ended. Enter your password again.", "step_ended": True})
+        _clear_cookie(request, out, signin.STEP_COOKIE)
+        return out
+    key = login_key(request, username)
+    if LIMITER.blocked(key):
+        raise _too_many()
+    used = {}
+
+    def check(user: str) -> bool:
+        used["kind"] = signin.check_code(session, user, code) if isinstance(code, str) else None
+        return used["kind"] is not None
+
+    try:
+        _, ok = signin.SECOND_STEPS.check(token, check)
+    except StepBusyError:
+        raise HTTPException(409, "That code is being checked. Try again in a moment.")
+    except StepEndedError:
+        ok = None
+    if not ok:
+        if ok is False:
+            LIMITER.fail(key)
+            signin.audit(session, username, f"Wrong second-step code for {signin._clean(username)} from {client}")
+        if signin.SECOND_STEPS.peek(token) is None:
+            out = JSONResponse(status_code=401, content={"detail": "Too many wrong codes, or the sign-in took too long. Enter your password again.", "step_ended": True})
+            _clear_cookie(request, out, signin.STEP_COOKIE)
+            return out
+        out = JSONResponse(status_code=401, content={"detail": "That code is not right", "totp_required": True})
+        _set_step_cookie(request, out, token)
+        return out
+    LIMITER.success(key)
+    out = JSONResponse({"status": "ok"})
+    _clear_cookie(request, out, signin.STEP_COOKIE)
+    _start_session(request, out, username, session)
+    if used.get("kind") != "code":
+        signin.audit(session, username, f"Used a {used.get('kind')} to sign in")       # S-2FA-7 (never the code itself)
+    signin.audit(session, username, f"Signed in from {client} (second step: {used.get('kind')})")
+    return out
+
+
+@router.post("/login/code")
+def login_code(payload: dict, request: Request, session: Session = Depends(get_session)):
+    """The second step of a sign-in that is waiting for one (its token is in the modelhub_2fa cookie)."""
+    _same_site(request)
+    return _second_step(request, session, request.cookies.get(signin.STEP_COOKIE, ""), payload.get("code"))
+
+
+SSO_REFUSED = {"provider": "The provider turned the sign-in down", "state": "That sign-in took too long or was not started here. Try again",
+               "binding": "That sign-in was started in another browser. Try again here"}
+
+
 @router.get("/oidc/start")
 def oidc_start(request: Request, session: Session = Depends(get_session)):
-    """Send the browser to the single sign-on provider."""
+    """Send the browser to the single sign-on provider, with a cookie that ties the answer to this browser (S-OIDC-1 to 3)."""
     if not signin.oidc_enabled(session):
         raise HTTPException(404, "Single sign-on is not set up")
-    if LIMITER.blocked(login_key(request, SSO_LIMIT_NAME)):
+    key = login_key(request, SSO_LIMIT_NAME)
+    if LIMITER.blocked(key):
         raise _too_many()
     try:
-        return RedirectResponse(signin.start(session, signin.redirect_uri(session, request)), status_code=302)
-    except signin.SignInError as e:
-        raise HTTPException(502, str(e))
+        begun = signin.start(session)
+    except (signin.SignInError, OIDCError) as e:
+        LIMITER.fail(key)                                                         # S-OIDC-10
+        why = f"refused ({e.kind})" if isinstance(e, OIDCError) else str(e)
+        signin.audit(session, "unknown", f"Single sign-on could not start for {_client_ip(request)}: {why}")
+        raise HTTPException(502, "Single sign-on is not available right now" if isinstance(e, OIDCError) else str(e))
+    response = RedirectResponse(begun.url, status_code=302)
+    response.set_cookie(**session_cookie(signin.OIDC_COOKIE, begun.binding, is_https(request), OIDC_STATE_TTL))
+    return response
 
 
 @router.get("/oidc/callback")
-def oidc_callback(request: Request, code: str = "", state: str = "", error: str = "", session: Session = Depends(get_session)):
+def oidc_callback(request: Request, session: Session = Depends(get_session)):
+    """The provider's answer (S-OIDC-4 to S-OIDC-10). No second step follows: the provider does its own."""
     client_ip = _client_ip(request)
     key = login_key(request, SSO_LIMIT_NAME)
     if LIMITER.blocked(key):
         raise _too_many()
     try:
-        if error:
-            raise signin.SignInError("The provider turned the sign-in down")
-        user = signin.finish(session, code, state, signin.redirect_uri(session, request))
-    except signin.SignInError as e:
+        user = signin.finish(session, dict(request.query_params), request.cookies.get(signin.OIDC_COOKIE, ""))
+    except (signin.SignInError, OIDCError) as e:
         LIMITER.fail(key)
-        signin.audit(session, "unknown", f"Failed single sign-on from {client_ip}: {e}")
-        from urllib.parse import quote
-        return RedirectResponse("/?sso_error=" + quote(str(e)[:200]), status_code=302)
+        if isinstance(e, OIDCError):                       # the kind only: never the code, state, nonce or a token (S-LOG-1)
+            shown, logged = SSO_REFUSED.get(e.kind, "Single sign-on failed. Try again"), f"refused ({e.kind})"
+        else:
+            shown = logged = str(e)
+        signin.audit(session, "unknown", f"Failed single sign-on from {client_ip}: {logged}")
+        response = RedirectResponse("/?sso_error=" + quote(shown[:200]), status_code=302)
+        _clear_cookie(request, response, signin.OIDC_COOKIE)
+        return response
     LIMITER.success(key)
     response = RedirectResponse("/", status_code=302)
+    _clear_cookie(request, response, signin.OIDC_COOKIE)
     _start_session(request, response, user.username, session)
     signin.audit(session, user.username, f"Signed in with single sign-on from {client_ip}")
     return response
@@ -156,8 +243,10 @@ def me(request: Request, session: Session = Depends(get_session)):
     user = getattr(request.state, "user", None) or {}
     named = user.get("username") or ""
     row = session.exec(select(AppUser).where(AppUser.username == named)).first() if named else None
-    return {"username": user.get("username"), "role": user.get("role"), "group": user.get("group"), "deny": user.get("deny") or [], "totp": signin.totp_enabled(session, named) if named else False,
-            "source": (row.source or "local") if row else "local", "can_two_step": bool(named) and not named.startswith("token:") and named != "extension"}
+    totp = signin.totp_enabled(session, named) if named else False
+    return {"username": user.get("username"), "role": user.get("role"), "group": user.get("group"), "deny": user.get("deny") or [], "totp": totp,
+            "source": (row.source or "local") if row else "local", "can_two_step": signin.can_two_step(session, named),
+            "backup_codes_left": signin.backup_codes_left(session, named) if totp else 0, "backup_codes_old": signin.backup_codes_old(session, named) if totp else False}
 
 
 def _own_name(request: Request) -> str:
@@ -195,22 +284,57 @@ def two_step_enable(payload: dict, request: Request, session: Session = Depends(
     return {"backup_codes": codes}
 
 
+def _prove(request: Request, session: Session, name: str, payload: dict) -> str:
+    """S-2FA-3: the account's password (the directory's password for an LDAP login) and a current code or a backup code,
+    so a left-open browser cannot change the second step. Wrong tries count toward the sign-in limiter. Returns the kind
+    of code used."""
+    key = login_key(request, name)
+    if LIMITER.blocked(key):
+        raise _too_many()
+    password, code = payload.get("password", ""), payload.get("code", "")
+    if not isinstance(password, str) or not isinstance(code, str):
+        raise HTTPException(400, "Password and code must be text")
+    source = signin.source_of(session, name)
+    if source == "admin":
+        ok = verify_password(password, get_setting(session, "auth_password_hash") or "")
+    elif source == "local":
+        row = session.exec(select(AppUser).where(AppUser.username == name)).first()
+        ok = bool(row and verify_password(password, row.password_hash))
+    elif source == "ldap":
+        ok = signin.ldap_password_ok(session, name, password)
+    else:
+        raise HTTPException(400, "This login has no password here. Ask the administrator to reset its two-step sign-in.")
+    kind = signin.check_code(session, name, code) if ok else None
+    if not kind:
+        LIMITER.fail(key)
+        signin.audit(session, name, f"Wrong password or code to change two-step sign-in from {_client_ip(request)}")
+        raise HTTPException(401, "The password or the code is not right")
+    LIMITER.success(key)
+    if kind != "code":
+        signin.audit(session, name, f"Used a {kind} to change two-step sign-in")
+    return kind
+
+
 @router.post("/2fa/disable")
 def two_step_disable(payload: dict, request: Request, session: Session = Depends(get_session)):
-    """Switch it off. It needs the account's password and a current code (or a backup code), so a left-open browser cannot do it."""
+    """Switch it off (S-2FA-3): the password and a current code or a backup code."""
     name = _own_name(request)
-    user = getattr(request.state, "user", None) or {}
-    password = payload.get("password") or ""
-    if user.get("role") == "admin":
-        ok = verify_password(password, get_setting(session, "auth_password_hash") or "")
-    else:
-        row = session.exec(select(AppUser).where(AppUser.username == name)).first()
-        ok = bool(row and ((row.source or "local") != "local" or verify_password(password, row.password_hash)))
-    if not ok or not signin.check_second_step(session, name, str(payload.get("code") or "")):
-        raise HTTPException(401, "The password or the code is not right")
+    _prove(request, session, name, payload)
     signin.disable_totp(session, name)
     signin.audit(session, name, "Two-step sign-in switched off")
     return {"status": "ok"}
+
+
+@router.post("/2fa/backup-codes")
+def two_step_new_backup_codes(payload: dict, request: Request, session: Session = Depends(get_session)):
+    """A new set of 10 backup codes replaces the old one (S-2FA-4); shown once. Needs the password and a code, like turning it off."""
+    name = _own_name(request)
+    if not signin.totp_enabled(session, name):
+        raise HTTPException(409, "Two-step sign-in is not on")
+    _prove(request, session, name, payload)
+    codes = signin.new_backup_codes(session, name)
+    signin.audit(session, name, "New set of backup codes made")
+    return {"backup_codes": codes}
 
 
 @router.post("/me/password")

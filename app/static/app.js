@@ -5643,7 +5643,7 @@ async function loadDatasets() {
 }
 
 // ---------- Sign-in security and shops (Settings) ----------
-const SIGNIN_PLAIN = ['oidc_issuer', 'oidc_client_id', 'oidc_name', 'oidc_allowed_domains', 'oidc_public_url', 'ldap_url', 'ldap_dn'];
+const SIGNIN_PLAIN = ['oidc_issuer', 'oidc_client_id', 'oidc_name', 'oidc_allowed_domains', 'oidc_redirect_url', 'ldap_url', 'ldap_dn'];
 function hintedSecret(el, isSet, savedText) {
   el.value = '';
   if (!el.dataset.hint) el.dataset.hint = el.placeholder;
@@ -5654,12 +5654,24 @@ async function loadTwoStep() {
   const res = await fetch('/api/auth/me');
   if (!res.ok) return;
   const me = await res.json();
-  if (!me.can_two_step) { box.textContent = 'Sign in with your own login to use two-step sign-in.'; return; }
+  if (!me.can_two_step) {
+    box.textContent = me.source === 'oidc' ? 'You sign in with single sign-on: your provider asks for the second step.' : 'Sign in with your own login to use two-step sign-in.';
+    return;
+  }
   if (me.totp) {
-    box.innerHTML = `<p><b>Two-step sign-in is on</b> for ${esc(me.username)}.</p><div class="row"><input id="twostep-off-password" type="password" autocomplete="current-password" placeholder="Your password"><input id="twostep-off-code" placeholder="A current code or a backup code" autocomplete="one-time-code"><button id="twostep-off" class="danger">Switch it off</button><span id="twostep-msg" class="muted"></span></div>`;
+    const left = me.backup_codes_old ? `${me.backup_codes_left} backup code(s) from an older version are left. Make a new set: the new codes are much harder to guess.` : `${me.backup_codes_left} backup code(s) left.`;
+    box.innerHTML = `<p><b>Two-step sign-in is on</b> for ${esc(me.username)}. ${esc(left)}</p><div class="row"><input id="twostep-off-password" type="password" autocomplete="current-password" placeholder="Your password"><input id="twostep-off-code" placeholder="A current code or a backup code" autocomplete="one-time-code"><button id="twostep-new-codes">New backup codes</button><button id="twostep-off" class="danger">Switch it off</button><span id="twostep-msg" class="muted"></span></div>`;
+    const proof = () => ({ password: $('#twostep-off-password').value, code: $('#twostep-off-code').value.trim() });
     $('#twostep-off').onclick = async () => {
-      const r = await jsonRequest('POST', '/api/auth/2fa/disable', { password: $('#twostep-off-password').value, code: $('#twostep-off-code').value.trim() });
+      const r = await jsonRequest('POST', '/api/auth/2fa/disable', proof());
       if (r.ok) loadTwoStep(); else $('#twostep-msg').textContent = await sourceErrorText(r);
+    };
+    $('#twostep-new-codes').onclick = async () => {
+      const r = await jsonRequest('POST', '/api/auth/2fa/backup-codes', proof());
+      if (!r.ok) { $('#twostep-msg').textContent = await sourceErrorText(r); return; }
+      const codes = (await r.json()).backup_codes;
+      box.innerHTML = `<p><b>New backup codes.</b> The old ones no longer work. Keep these somewhere safe. Each works once, and they are not shown again.</p><pre>${codes.map(esc).join('\n')}</pre><button id="twostep-done">I have saved them</button>`;
+      $('#twostep-done').onclick = loadTwoStep;
     };
     return;
   }
@@ -5682,13 +5694,13 @@ async function loadTwoStep() {
   };
 }
 function loadSignin(s) {
-  $('#sso-redirect').textContent = location.origin + '/api/auth/oidc/callback';
+  $('#sso-redirect').textContent = s.oidc_redirect_url || (location.origin + '/api/auth/oidc/callback');
   for (const k of SIGNIN_PLAIN) $('#' + k.replace(/_/g, '-')).value = s[k] || '';
   hintedSecret($('#oidc-client-secret'), !!s.oidc_client_secret, 'Saved (type a new one to replace it)');
   $('#oidc-role').value = s.oidc_role === 'member' ? 'member' : 'viewer';
   $('#oidc-auto-create').checked = s.oidc_auto_create === 'true';
   $('#ldap-role').value = s.ldap_role === 'member' ? 'member' : 'viewer';
-  $('#ldap-auto-create').checked = s.ldap_auto_create !== 'false';
+  $('#ldap-auto-create').checked = s.ldap_auto_create === 'true';
   loadTwoStep();
 }
 $('#signin-save').addEventListener('click', async () => {
@@ -6277,9 +6289,9 @@ function showAuthOverlay(mode) {
   $('#auth-submit-btn').onclick = async () => {
     const username = $('#auth-username').value.trim();
     const password = $('#auth-password').value;
-    const endpoint = setup ? '/api/auth/setup' : '/api/auth/login';
-    const body = setup ? { code: $('#auth-setup-code').value.trim(), password, password_repeat: $('#auth-password2').value } : { username, password };
-    if (!setup && !$('#auth-code-label').classList.contains('hidden')) body.code = $('#login-code').value.trim();
+    const waiting = !setup && !$('#auth-code-label').classList.contains('hidden');    // the password was right: only the code is sent now
+    const endpoint = setup ? '/api/auth/setup' : (waiting ? '/api/auth/login/code' : '/api/auth/login');
+    const body = setup ? { code: $('#auth-setup-code').value.trim(), password, password_repeat: $('#auth-password2').value } : (waiting ? { code: $('#login-code').value.trim() } : { username, password });
     const res = await fetch(endpoint, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -6287,7 +6299,8 @@ function showAuthOverlay(mode) {
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       $('#auth-status').textContent = data.detail || 'Failed.';
-      if (data.totp_required) { $('#auth-code-label').classList.remove('hidden'); $('#login-code').focus(); }
+      if (data.totp_required) { $('#auth-code-label').classList.remove('hidden'); $('#login-code').value = ''; $('#login-code').focus(); }
+      if (data.step_ended) { $('#auth-code-label').classList.add('hidden'); $('#auth-password').value = ''; $('#auth-password').focus(); }
       return;
     }
     overlay.classList.add('hidden');                  // setup signs in too

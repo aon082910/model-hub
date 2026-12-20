@@ -15,10 +15,12 @@ from starlette.testclient import TestClient
 from app import auth, shop_orders, signin, stock
 from app.db import engine
 from app.models import ActivityLog, AppUser, Model3D, Order, QueueItem, StockItem, UserSecurity
+from app.aon_signin import totp_code, totp_uri, totp_verify
 from app.settings_store import get_setting, set_setting
+from tests.oidc_fake import FakeProvider, begin, settings as sso_settings
 
 PW = "a long enough password"
-SETTING_KEYS = ("oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_auto_create", "oidc_role", "oidc_allowed_domains", "oidc_name", "oidc_public_url", "ldap_url", "ldap_dn", "ldap_role",
+SETTING_KEYS = ("oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_auto_create", "oidc_role", "oidc_allowed_domains", "oidc_name", "oidc_public_url", "oidc_redirect_url", "oidc_scopes", "ldap_url", "ldap_dn", "ldap_role",
                 "ldap_auto_create", "woo_url", "woo_key", "woo_secret", "shipstation_key", "shipstation_secret", "shop_sync", "shop_sync_last", "shop_hook_secret", "stock_auto_restock",
                 "shop_name", "quote_currency", "notify_webhook_url")
 
@@ -56,8 +58,7 @@ def tidy(authed):
     auth.reset_login_limits()
     yield
     auth.reset_login_limits()
-    signin._states.clear()
-    signin._discovery.clear()
+    signin.reset_oidc()
     authed.put("/api/settings", json={k: "" for k in SETTING_KEYS})
     for u in authed.get("/api/users").json()["users"]:
         authed.delete(f"/api/users/{u['id']}")
@@ -79,15 +80,16 @@ def member(authed, tidy):
 
 # ---------------------------------------------------------------- the one-time code itself
 def test_codes_follow_the_published_test_values():
+    """The module's TOTP (S-2FA-1) gives the RFC 6238 values; the shared cases.json runs from app/aon_signin."""
     secret = base64.b32encode(b"12345678901234567890").decode()                   # RFC 6238, sha1
-    assert signin.code_at(secret, 59) == "287082" and signin.code_at(secret, 1111111109) == "081804" and signin.code_at(secret, 20000000000) == "353130"
-    assert signin.verify_code(secret, "287082", now=59) == 1
-    assert signin.verify_code(secret, "287 082", now=59 + 30) == 1                 # one step late is fine, and spaces are ignored
-    assert signin.verify_code(secret, "287082", now=59 + 90) is None               # three steps late is not
-    assert signin.verify_code(secret, "287082", after_counter=1, now=59) is None   # already used
-    assert signin.verify_code(secret, "28708", now=59) is None and signin.verify_code(secret, "abcdef", now=59) is None and signin.verify_code(secret, None, now=59) is None
-    uri = signin.otpauth_uri("a b", secret)
-    assert uri.startswith("otpauth://totp/Model%20Hub:a%20b?") and f"secret={secret}" in uri and "issuer=Model+Hub" in uri
+    assert totp_code(secret, 59) == "287082" and totp_code(secret, 1111111109) == "081804" and totp_code(secret, 20000000000) == "353130"
+    assert totp_verify(secret, "287082", 0, 59) == 1
+    assert totp_verify(secret, "287 082", 0, 59 + 30) == 1                          # one step late is fine, and spaces are ignored
+    assert totp_verify(secret, "287082", 0, 59 + 90) is None                        # three steps late is not
+    assert totp_verify(secret, "287082", 1, 59) is None                             # already used
+    assert totp_verify(secret, "28708", 0, 59) is None and totp_verify(secret, "abcdef", 0, 59) is None and totp_verify(secret, None, 0, 59) is None
+    uri = totp_uri(signin.ISSUER, "a b", secret)
+    assert uri.startswith("otpauth://totp/Model%20Hub:a%20b?") and f"secret={secret}" in uri and "issuer=Model%20Hub" in uri
 
 
 # ---------------------------------------------------------------- two-step sign-in through the API
@@ -102,30 +104,31 @@ def test_two_step_signin_end_to_end(authed, member):
     assert re.fullmatch(r"[A-Z2-7]{32}", secret) and begun["uri"].startswith("otpauth://totp/")
     assert c.post("/api/auth/2fa/enable", json={"code": "000000"}).status_code == 400
     assert get_setting(Session(engine), "auth_username") is not None
-    step = signin.verify_code(secret, signin.code_at(secret))
-    codes = c.post("/api/auth/2fa/enable", json={"code": signin.code_at(secret)}).json()["backup_codes"]
-    assert len(codes) == 8 and all(re.fullmatch(r"[0-9a-f]{4}-[0-9a-f]{4}", x) for x in codes) and step is not None
+    step = totp_verify(secret, totp_code(secret))
+    codes = c.post("/api/auth/2fa/enable", json={"code": totp_code(secret)}).json()["backup_codes"]
+    assert len(codes) == 10 and all(re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}", x) for x in codes) and step is not None   # 80 bits each (S-2FA-4)
     assert c.post("/api/auth/2fa/begin").status_code == 409                                                    # already on
     assert c.get("/api/auth/me").json()["totp"] is True
     with Session(engine) as s:
         row = signin.security_row(s, member)
         assert codes[0] not in (row.backup_json or "") and codes[0].replace("-", "") not in (row.backup_json or "")      # only hashes are kept
+        assert row.backup_v2 is True
         counter = row.last_counter
     other = _fresh()
     r = _login(other, member)
     assert r.status_code == 401 and r.json()["totp_required"] is True and "modelhub_session" not in other.cookies
     assert _login(other, member, code="000000").status_code == 401
     assert _login(other, member, code=123456).status_code == 401                                               # a number, not text
-    assert _login(other, member, code=signin._code(secret, counter)).status_code == 401                        # that step was used to set it up
-    assert _login(other, member, code=signin._code(secret, counter + 1)).status_code == 200
+    assert _login(other, member, code=totp_code(secret, counter * 30)).status_code == 401                      # that step was used to set it up
+    assert _login(other, member, code=totp_code(secret, (counter + 1) * 30)).status_code == 200
     again = _fresh()
-    assert _login(again, member, code=signin._code(secret, counter + 1)).status_code == 401                   # a code works once
+    assert _login(again, member, code=totp_code(secret, (counter + 1) * 30)).status_code == 401                 # a code works once
     assert _login(again, member, code=codes[0]).status_code == 200                                             # a backup code works
     assert _login(_fresh(), member, code=codes[0]).status_code == 401                                          # ...once
     assert _login(_fresh(), member, code=codes[0].replace("-", "").upper()).status_code == 401                 # (already used; the format is forgiving, the code is not)
     assert _login(_fresh(), member, code=codes[1].replace("-", "").upper()).status_code == 200
     with Session(engine) as s:
-        assert signin.backup_codes_left(s, member) == 6
+        assert signin.backup_codes_left(s, member) == 8
     # the member cannot switch it off with the password alone, or with the code alone
     assert again.post("/api/auth/2fa/disable", json={"password": PW}).status_code == 401
     assert again.post("/api/auth/2fa/disable", json={"password": "wrong password!", "code": codes[2]}).status_code == 401
@@ -137,7 +140,7 @@ def test_the_administrator_can_reset_a_lost_second_step_and_removing_a_user_forg
     c = _fresh()
     _login(c, member)
     secret = c.post("/api/auth/2fa/begin").json()["secret"]
-    c.post("/api/auth/2fa/enable", json={"code": signin.code_at(secret)})
+    c.post("/api/auth/2fa/enable", json={"code": totp_code(secret)})
     users = authed.get("/api/users").json()["users"]
     mine = next(u for u in users if u["username"] == member)
     assert mine["two_step"] is True and mine["source"] == "local"
@@ -147,7 +150,7 @@ def test_the_administrator_can_reset_a_lost_second_step_and_removing_a_user_forg
     c = _fresh()
     _login(c, member)
     secret = c.post("/api/auth/2fa/begin").json()["secret"]
-    assert c.post("/api/auth/2fa/enable", json={"code": signin.code_at(secret)}).status_code == 200
+    assert c.post("/api/auth/2fa/enable", json={"code": totp_code(secret)}).status_code == 200
     with Session(engine) as s:
         assert signin.security_row(s, member) is not None
     authed.delete(f"/api/users/{mine['id']}")
@@ -214,6 +217,9 @@ def test_a_directory_user_signs_in_and_gets_a_viewer_account(authed, tidy, monke
     monkeypatch.setattr(signin, "_ldap_bind", fake)
     assert _login(_fresh(), "alice", "directory pass").status_code == 401 and calls == []                       # not set up: the directory is not asked
     _ldap(authed)
+    assert _login(_fresh(), "alice", "directory pass").status_code == 401                                       # accounts are not made by default
+    assert not any(u["username"] == "alice" for u in authed.get("/api/users").json()["users"])
+    _ldap(authed, create="true")
     assert _login(_fresh(), "alice", "wrong").status_code == 401
     assert calls[-1][:2] == ("ldap://ldap.local", "uid=alice,ou=people,dc=ex,dc=com")
     c = _fresh()
@@ -236,7 +242,7 @@ def test_a_directory_user_signs_in_and_gets_a_viewer_account(authed, tidy, monke
 def test_the_directory_cannot_take_over_a_local_account_or_the_administrator_or_use_an_empty_password(authed, member, monkeypatch):
     calls = []
     monkeypatch.setattr(signin, "_ldap_bind", lambda url, dn, password: calls.append(dn) or True)               # a directory that accepts anything
-    _ldap(authed)
+    _ldap(authed, create="true")
     assert _login(_fresh(), member, "not the local password").status_code == 401 and calls == []                # a local account is proved locally only
     admin = authed.get("/api/auth/me").json()["username"]
     assert _login(_fresh(), admin, "not the admin password").status_code == 401 and calls == []
@@ -286,38 +292,12 @@ def test_without_the_ldap_package_the_error_is_clear(authed, tidy):
 
 
 # ---------------------------------------------------------------- single sign-on
-DISCOVERY = {"issuer": "https://idp.example", "authorization_endpoint": "https://idp.example/authorize", "token_endpoint": "https://idp.example/token", "userinfo_endpoint": "https://idp.example/userinfo"}
-
-
-class Idp:
-    def __init__(self, info):
-        self.info, self.token_calls, self.fail_token = info, [], False
-
-    def get(self, url, **kw):
-        if url.endswith("/.well-known/openid-configuration"):
-            return httpx.Response(200, json=DISCOVERY)
-        assert url == DISCOVERY["userinfo_endpoint"] and kw["headers"]["Authorization"] == "Bearer at-123"
-        return httpx.Response(200, json=self.info)
-
-    def post(self, url, **kw):
-        assert url == DISCOVERY["token_endpoint"]
-        self.token_calls.append(kw["data"])
-        return httpx.Response(400 if self.fail_token else 200, json={} if self.fail_token else {"access_token": "at-123", "token_type": "Bearer"})
-
-
-def _sso(authed, monkeypatch, info, **settings):
-    idp = Idp(info)
+def _sso(authed, monkeypatch, info, **more):
+    idp = FakeProvider(info)
     monkeypatch.setattr(httpx, "get", idp.get)
     monkeypatch.setattr(httpx, "post", idp.post)
-    authed.put("/api/settings", json={"oidc_issuer": "https://idp.example/", "oidc_client_id": "modelhub", "oidc_client_secret": "shh-secret", "oidc_name": "Authentik", **settings})
+    authed.put("/api/settings", json=sso_settings(oidc_client_secret="shh-secret", oidc_name="Authentik", **more))
     return idp
-
-
-def _begin(c):
-    r = c.get("/api/auth/oidc/start", follow_redirects=False)
-    assert r.status_code == 302, r.text
-    q = parse_qs(urlparse(r.headers["location"]).query)
-    return r.headers["location"], {k: v[0] for k, v in q.items()}
 
 
 def test_single_sign_on_uses_the_code_flow_with_pkce(authed, tidy, monkeypatch):
@@ -326,17 +306,19 @@ def test_single_sign_on_uses_the_code_flow_with_pkce(authed, tidy, monkeypatch):
     assert c.get("/api/auth/status").json()["sso"] is False
     idp = _sso(authed, monkeypatch, {"sub": "u1", "preferred_username": "frida", "email": "frida@ex.com", "email_verified": True}, oidc_auto_create="true", oidc_role="member")
     assert c.get("/api/auth/status").json() == {"configured": True, "sso": True, "sso_name": "Authentik"}
-    location, q = _begin(c)
+    location, q = begin(c, idp)
     assert location.startswith("https://idp.example/authorize?") and q["response_type"] == "code" and q["client_id"] == "modelhub" and q["code_challenge_method"] == "S256"
-    assert q["redirect_uri"].endswith("/api/auth/oidc/callback") and q["scope"] == "openid profile email" and len(q["state"]) >= 20
+    assert q["redirect_uri"] == "https://hub.example/api/auth/oidc/callback" and q["scope"] == "openid profile email" and len(q["state"]) >= 22 and len(q["nonce"]) >= 22
+    assert c.cookies.get("modelhub_oidc")                                                                      # the browser binding (S-OIDC-3)
     r = c.get("/api/auth/oidc/callback", params={"code": "abc", "state": q["state"]}, follow_redirects=False)
-    assert r.status_code == 302 and r.headers["location"] == "/" and "modelhub_session" in r.headers["set-cookie"] and "HttpOnly" in r.headers["set-cookie"]
+    assert r.status_code == 302 and r.headers["location"] == "/" and "HttpOnly" in r.headers["set-cookie"]
+    assert c.cookies.get("modelhub_session") and not c.cookies.get("modelhub_oidc")                           # the binding cookie is deleted
     sent = idp.token_calls[0]
     assert sent["grant_type"] == "authorization_code" and sent["code"] == "abc" and sent["client_secret"] == "shh-secret" and sent["redirect_uri"] == q["redirect_uri"]
     challenge = base64.urlsafe_b64encode(hashlib.sha256(sent["code_verifier"].encode()).digest()).decode().rstrip("=")
-    assert challenge == q["code_challenge"]                                                                    # the verifier matches what the provider was shown
+    assert challenge == q["code_challenge"] and len(sent["code_verifier"]) == 43                               # the verifier matches what the provider was shown
     me = c.get("/api/auth/me").json()
-    assert (me["username"], me["role"], me["source"]) == ("frida", "member", "oidc")
+    assert (me["username"], me["role"], me["source"], me["can_two_step"]) == ("frida", "member", "oidc", False)
     assert c.get("/api/settings").status_code == 403                                                           # a member, never the administrator
     again = _fresh()
     assert again.get("/api/auth/oidc/callback", params={"code": "abc", "state": q["state"]}, follow_redirects=False).headers["location"].startswith("/?sso_error=")   # a state works once
@@ -347,7 +329,7 @@ def test_single_sign_on_refusals(authed, tidy, monkeypatch):
 
     def run(c=None, **params):
         c = c or _fresh()
-        _, q = _begin(c)
+        _, q = begin(c, idp)
         r = c.get("/api/auth/oidc/callback", params={"code": "abc", "state": q["state"], **params}, follow_redirects=False)
         return c, r
 
@@ -367,12 +349,13 @@ def test_single_sign_on_refusals(authed, tidy, monkeypatch):
     r = _fresh().get("/api/auth/oidc/callback", params={"code": "abc", "state": "made-up"}, follow_redirects=False)
     assert r.headers["location"].startswith("/?sso_error=")
     c = _fresh()
-    _, q = _begin(c)
+    _, q = begin(c, idp)
     assert c.get("/api/auth/oidc/callback", params={"error": "access_denied", "state": q["state"]}, follow_redirects=False).headers["location"].startswith("/?sso_error=")
     idp.fail_token = True
     assert run()[1].headers["location"].startswith("/?sso_error=")
     idp.fail_token = False
-    # the provider claims a name that belongs to the administrator or to a local account
+    # another person at the provider claims a name that belongs to the administrator or to a local account
+    idp.info.update({"sub": "u2"})
     admin = authed.get("/api/auth/me").json()["username"]
     for taken in (admin, admin.upper()):
         idp.info.update({"preferred_username": taken})
@@ -387,14 +370,22 @@ def test_single_sign_on_refusals(authed, tidy, monkeypatch):
     idp.info.pop("sub")
     idp.info.update({"preferred_username": "hana2"})
     assert run()[1].headers["location"].startswith("/?sso_error=")
+    assert not any(u["username"] in (admin, admin.upper(), "hana2") and u["source"] == "oidc" for u in authed.get("/api/users").json()["users"])
 
 
 def test_a_provider_with_a_bad_configuration_is_refused(authed, tidy, monkeypatch):
-    authed.put("/api/settings", json={"oidc_issuer": "ftp://idp.example", "oidc_client_id": "x"})
+    authed.put("/api/settings", json=sso_settings(oidc_issuer="ftp://idp.example"))
     assert _fresh().get("/api/auth/oidc/start", follow_redirects=False).status_code == 502
-    bad = dict(DISCOVERY, token_endpoint="javascript:alert(1)")
-    monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Response(200, json=bad))
-    authed.put("/api/settings", json={"oidc_issuer": "https://idp2.example"})
+    idp = FakeProvider({"sub": "u1"})
+    idp.discovery["token_endpoint"] = "javascript:alert(1)"
+    monkeypatch.setattr(httpx, "get", idp.get)
+    authed.put("/api/settings", json={"oidc_issuer": "https://idp.example"})
+    assert _fresh().get("/api/auth/oidc/start", follow_redirects=False).status_code == 502
+    signin.reset_oidc()
+    idp.discovery = dict(idp.discovery, token_endpoint="http://idp.example/token")                           # plain http to a host that is not this machine (S-OIDC-6)
+    assert _fresh().get("/api/auth/oidc/start", follow_redirects=False).status_code == 502
+    signin.reset_oidc()
+    idp.discovery = dict(idp.discovery, token_endpoint="https://idp.example/token", issuer="https://someone-else.example")
     assert _fresh().get("/api/auth/oidc/start", follow_redirects=False).status_code == 502
 
 
@@ -679,6 +670,6 @@ def test_the_new_events_can_be_switched_and_the_controls_are_in_the_page():
     html, js = (root / "index.html").read_text(encoding="utf-8"), (root / "app.js").read_text(encoding="utf-8")
     for element in ("signin-box", "shops-box", "login-code", "stock-auto-restock"):
         assert f'id="{element}"' in html, element
-    for needle in ("/api/auth/2fa/begin", "/api/auth/2fa/enable", "/api/settings/shops", "quote-link", "oidc_issuer", "ldap_url", "totp_required", "two-step-reset"):
+    for needle in ("/api/auth/2fa/begin", "/api/auth/2fa/enable", "/api/auth/2fa/backup-codes", "/api/auth/login/code", "/api/settings/shops", "quote-link", "oidc_issuer", "oidc_redirect_url", "ldap_url", "totp_required", "step_ended", "two-step-reset"):
         assert needle in js, needle
     assert "/api/activity/export.csv" in html
