@@ -3,8 +3,9 @@
 * **Two-step sign-in (TOTP).** Any account can add an authenticator app (RFC 6238: 6 digits, 30 seconds). Once it is switched on, a correct password is not enough: the code is needed too.
   Eight single-use backup codes are shown once; only their hashes are kept. A code works once (a replay is refused).
 * **Single sign-on (OpenID Connect).** The authorization-code flow with PKCE. Model Hub asks the provider's user-info endpoint who signed in (over the provider's own https address), so no
-  token signature has to be checked here. A person who signs in this way becomes a *member* or *viewer* account (never the administrator), and only if you allow new accounts to be made
-  (optionally only for some e-mail domains) or an account of that name already exists.
+  token signature has to be checked here (when the token answer carries an ID token, its issuer, audience, subject and the nonce sent with the request must match). A person who signs
+  in this way becomes a *member* or *viewer* account (never the administrator), and only if you allow new accounts to be made (optionally only for some e-mail domains) or the
+  administrator added a single sign-on login of that name. That login is tied to the provider's subject (`sub`) at its first sign-in, so a renamed outside account cannot take it over.
 * **LDAP.** A password that is not a local one is tried as a directory bind (`ldap3`, loaded only when used) with a DN pattern you give. The same rules: never the administrator, a role you pick,
   and a local account of the same name is never taken over.
 * Every sign-in, failed sign-in, sign-out and security change is written to the activity log (action *security*, visible to the administrator only), which can be exported as CSV.
@@ -182,20 +183,30 @@ def outside_role(session: Session, key: str) -> str:
     return role if role in ROLES_FOR_OUTSIDE else "viewer"
 
 
-def account_for(session: Session, username: str, source: str, role: str, create: bool) -> AppUser:
+def account_for(session: Session, username: str, source: str, role: str, create: bool, external_id: str = "") -> AppUser:
     """The account of someone who proved who they are elsewhere. A local account of the same name is never used (that would let the
-    directory or the provider take over a password account), and nothing is made unless creating is allowed."""
+    directory or the provider take over a password account), and nothing is made unless creating is allowed. With external_id
+    (single sign-on: issuer and subject), the account is tied to that one outside identity at its first sign-in."""
     row = session.exec(select(AppUser).where(AppUser.username == username)).first()
     if row:
         if (row.source or "local") != source:
             raise SignInError(f"A different account is already called {_clean(username)}")
+        if external_id:
+            if row.external_id and row.external_id != external_id:
+                raise SignInError(f"The account {_clean(username)} here belongs to a different person at the provider")
+            if not row.external_id:
+                row.external_id = external_id
+                session.add(row)
+                session.commit()
+                audit(session, username, "Single sign-on login tied to its provider account")
         return row
     admin = _s(session, "auth_username")
     if username.lower() == admin.lower() or any(u.lower() == username.lower() for u in session.exec(select(AppUser.username)).all()):
         raise SignInError("That name belongs to the administrator account")
     if not create:
         raise SignInError("There is no account for you here yet. Ask the administrator to add you")
-    row = AppUser(username=username[:120], password_hash="!" + secrets.token_hex(16), role=role, source=source)   # no password hash can match "!..."
+    row = AppUser(username=username[:120], password_hash="!" + secrets.token_hex(16), role=role, source=source,
+                  external_id=external_id or None)   # no password hash can match "!..."
     session.add(row)
     session.commit()
     session.refresh(row)
@@ -287,8 +298,10 @@ def discover(issuer: str) -> dict:
 def redirect_uri(session: Session, request) -> str:
     base = _s(session, "oidc_public_url")
     if not base:
-        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip() or request.url.scheme
-        host = request.headers.get("x-forwarded-host", "").split(",")[0].strip() or request.headers.get("host") or request.url.netloc
+        from app.auth import PROXIES, peer
+        trusted = PROXIES.trusted(peer(request))                     # forwarding headers count only from TRUSTED_PROXIES (S-NET-2)
+        proto = (request.headers.get("x-forwarded-proto", "").split(",")[0].strip() if trusted else "") or request.url.scheme
+        host = (request.headers.get("x-forwarded-host", "").split(",")[0].strip() if trusted else "") or request.headers.get("host") or request.url.netloc
         base = f"{proto}://{host}"
     return base.rstrip("/") + "/api/auth/oidc/callback"
 
@@ -301,11 +314,11 @@ def start(session: Session, uri: str) -> str:
         _states.pop(key, None)
     if len(_states) > 500:
         raise SignInError("Too many sign-ins are waiting; try again in a few minutes")
-    state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
-    _states[state] = {"verifier": verifier, "expires": now + STATE_SECONDS}
+    state, verifier, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(48), secrets.token_urlsafe(24)
+    _states[state] = {"verifier": verifier, "nonce": nonce, "expires": now + STATE_SECONDS}
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     query = urlencode({"response_type": "code", "client_id": _s(session, "oidc_client_id"), "redirect_uri": uri, "scope": _s(session, "oidc_scopes") or "openid profile email",
-                       "state": state, "code_challenge": challenge, "code_challenge_method": "S256"})
+                       "state": state, "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256"})
     sep = "&" if "?" in doc["authorization_endpoint"] else "?"
     return doc["authorization_endpoint"] + sep + query
 
@@ -323,17 +336,21 @@ def finish(session: Session, code: str, state: str, uri: str) -> AppUser:
         data["client_secret"] = _s(session, "oidc_client_secret")
     try:
         token = httpx.post(doc["token_endpoint"], data=data, timeout=15, follow_redirects=False)
-        access = token.json().get("access_token") if token.status_code == 200 else None
+        answer = token.json() if token.status_code == 200 else {}
+        access = answer.get("access_token") if isinstance(answer, dict) else None
     except Exception as e:
         raise SignInError(f"The provider could not be reached ({e.__class__.__name__})")
     if not access:
         raise SignInError("The provider refused the sign-in")
+    claims = _id_token_claims(answer.get("id_token"), _s(session, "oidc_issuer"), _s(session, "oidc_client_id"), pending.get("nonce", ""))
     try:
         info = httpx.get(doc["userinfo_endpoint"], headers={"Authorization": f"Bearer {access}"}, timeout=15, follow_redirects=False).json()
     except Exception as e:
         raise SignInError(f"The provider did not say who you are ({e.__class__.__name__})")
     if not isinstance(info, dict) or not info.get("sub"):
         raise SignInError("The provider did not say who you are")
+    if claims is not None and str(claims.get("sub")) != str(info.get("sub")):
+        raise SignInError("The provider's answers do not agree about who you are")
     email = str(info.get("email") or "")
     name = str(info.get("preferred_username") or "")
     if not name and email:
@@ -346,4 +363,27 @@ def finish(session: Session, code: str, state: str, uri: str) -> AppUser:
     domains = [d.strip().lower().lstrip("@") for d in re.split(r"[,\s;]+", _s(session, "oidc_allowed_domains")) if d.strip()]
     if domains and (info.get("email_verified") is False or email.rpartition("@")[2].lower() not in domains):
         raise SignInError("Your e-mail address is not from a domain that may sign in here")
-    return account_for(session, name, "oidc", outside_role(session, "oidc_role"), _s(session, "oidc_auto_create") == "true")
+    subject = f"{_s(session, 'oidc_issuer').rstrip('/')}|{info['sub']}"
+    return account_for(session, name, "oidc", outside_role(session, "oidc_role"), _s(session, "oidc_auto_create") == "true", external_id=subject)
+
+
+def _id_token_claims(id_token, issuer: str, client_id: str, nonce: str) -> Optional[dict]:
+    """The claims of the ID token from the token answer, checked against what this sign-in sent: issuer, audience and nonce.
+    The token came straight from the provider's token address over the connection Model Hub opened, so its signature is not
+    checked here (OpenID Connect Core 3.1.3.7). None when the provider sent no ID token (the user-info answer is used alone)."""
+    if not id_token:
+        return None
+    try:
+        payload = str(id_token).split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except Exception:
+        raise SignInError("The provider sent an ID token that cannot be read")
+    if not isinstance(claims, dict):
+        raise SignInError("The provider sent an ID token that cannot be read")
+    audience = claims.get("aud")
+    audiences = audience if isinstance(audience, list) else [audience]
+    if str(claims.get("iss") or "").rstrip("/") != issuer.rstrip("/") or client_id not in audiences:
+        raise SignInError("The ID token is not for this sign-in")
+    if not nonce or not hmac.compare_digest(str(claims.get("nonce") or "").encode("utf-8", "replace"), nonce.encode()):
+        raise SignInError("The ID token is not for this sign-in")
+    return claims

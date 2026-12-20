@@ -6160,7 +6160,7 @@ $('#whoami-logout').addEventListener('click', async () => {
 $('#whoami-password').addEventListener('click', async () => {
   const current = prompt('Your current password:');
   if (current === null) return;
-  const next = prompt('A new password (8 or more characters):');
+  const next = prompt('A new password (12 or more characters):');
   if (next === null) return;
   const res = await jsonRequest('POST', '/api/auth/me/password', { current_password: current, new_password: next });
   showNotice(res.ok ? 'Password changed.' : await sourceErrorText(res));
@@ -6189,9 +6189,13 @@ async function loadUsers() {
 $('#add-user-btn').addEventListener('click', async () => {
   const res = await jsonRequest('POST', '/api/users', {
     username: $('#new-user-name').value.trim(), password: $('#new-user-password').value, role: $('#new-user-role').value,
+    source: $('#new-user-source').value,
   });
   $('#users-status').textContent = res.ok ? 'Added.' : await sourceErrorText(res);
   if (res.ok) { $('#new-user-name').value = ''; $('#new-user-password').value = ''; loadUsers(); }
+});
+$('#new-user-source').addEventListener('change', () => {
+  $('#new-user-password').classList.toggle('hidden', $('#new-user-source').value !== 'local');
 });
 $('#users-list').addEventListener('change', async (e) => {
   if (e.target.classList.contains('user-group')) {
@@ -6216,7 +6220,7 @@ $('#users-list').addEventListener('click', async (e) => {
     $('#users-status').textContent = res.ok ? 'Two-step sign-in reset.' : await sourceErrorText(res);
     loadUsers();
   } else if (e.target.classList.contains('user-reset')) {
-    const password = prompt('A new password for this person (8 or more characters):');
+    const password = prompt('A new password for this person (12 or more characters):');
     if (password === null) return;
     const res = await jsonRequest('PATCH', `/api/users/${row.dataset.id}`, { password });
     $('#users-status').textContent = res.ok ? 'Password changed.' : await sourceErrorText(res);
@@ -6254,9 +6258,17 @@ async function loadViewerColor() {
 
 function showAuthOverlay(mode) {
   const overlay = $('#auth-overlay');
+  const setup = mode === 'setup';
   overlay.classList.remove('hidden');
-  $('#auth-title').textContent = mode === 'setup' ? 'Create admin account' : 'Sign in';
-  $('#auth-submit-btn').textContent = mode === 'setup' ? 'Create account' : 'Sign in';
+  $('#auth-title').textContent = setup ? 'Set the administrator password' : 'Sign in';
+  $('#auth-submit-btn').textContent = setup ? 'Set password and sign in' : 'Sign in';
+  for (const id of ['#auth-setup-help', '#auth-setup-code-label', '#auth-password2-label']) $(id).classList.toggle('hidden', !setup);
+  $('#auth-password').autocomplete = setup ? 'new-password' : 'current-password';
+  $('#auth-username').readOnly = setup;
+  if (setup) {
+    $('#auth-username').value = ssoInfo.username || '';
+    if (ssoInfo.local === false) $('#auth-status').textContent = 'You are not on the local network. Open Model Hub by its LAN address to set the first password.';
+  }
   const sso = $('#auth-sso-btn');
   sso.classList.toggle('hidden', !(mode === 'login' && ssoInfo.sso));
   sso.textContent = `Sign in with ${ssoInfo.sso_name || 'single sign-on'}`;
@@ -6265,9 +6277,9 @@ function showAuthOverlay(mode) {
   $('#auth-submit-btn').onclick = async () => {
     const username = $('#auth-username').value.trim();
     const password = $('#auth-password').value;
-    const endpoint = mode === 'setup' ? '/api/auth/setup' : '/api/auth/login';
-    const body = { username, password };
-    if (mode === 'login' && !$('#auth-code-label').classList.contains('hidden')) body.code = $('#login-code').value.trim();
+    const endpoint = setup ? '/api/auth/setup' : '/api/auth/login';
+    const body = setup ? { code: $('#auth-setup-code').value.trim(), password, password_repeat: $('#auth-password2').value } : { username, password };
+    if (!setup && !$('#auth-code-label').classList.contains('hidden')) body.code = $('#login-code').value.trim();
     const res = await fetch(endpoint, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -6278,14 +6290,7 @@ function showAuthOverlay(mode) {
       if (data.totp_required) { $('#auth-code-label').classList.remove('hidden'); $('#login-code').focus(); }
       return;
     }
-    if (mode === 'setup') {
-      // account created but not signed in yet -- log in immediately with the same creds
-      await fetch('/api/auth/login', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-    }
-    overlay.classList.add('hidden');
+    overlay.classList.add('hidden');                  // setup signs in too
     const whoRes = await fetch('/api/auth/me');
     if (whoRes.ok) applyUser(await whoRes.json());
     await loadViewerColor();

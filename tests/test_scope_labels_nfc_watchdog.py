@@ -23,7 +23,7 @@ def _app():
 
 
 def _login(name):
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
     c = TestClient(_app())
     assert c.post("/api/auth/login", json={"username": name, "password": PW}).status_code == 200
     return c

@@ -197,7 +197,7 @@ def test_the_orders_area_covers_invoices_and_only_the_administrator_voids(authed
     g = authed.post("/api/access-groups", json={"name": "NoOrders", "deny": ["orders"]}).json()
     authed.post("/api/users", json={"username": "invmember", "password": PW, "role": "member"})
     uid = next(u["id"] for u in authed.get("/api/users").json()["users"] if u["username"] == "invmember")
-    auth._login_attempts.clear()
+    auth.reset_login_limits()
     c = TestClient(_app())
     assert c.post("/api/auth/login", json={"username": "invmember", "password": PW}).status_code == 200
     o = _order(authed, prices=(5.0,), quantity=1)

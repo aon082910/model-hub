@@ -313,14 +313,18 @@ def test_tokens_are_not_in_backups_and_survive_a_restore(authed):
 
 # ---------- the session cookie behind HTTPS ----------
 
-def test_the_session_cookie_is_https_only_behind_an_https_proxy(authed):
+def test_the_session_cookie_is_https_only_behind_an_https_proxy(authed, monkeypatch):
     from app import auth
+    from app.aon_signin import Proxies
     authed.post("/api/users", json={"username": "cookieuser", "password": PW})
     try:
         c = _anon()
         r = c.post("/api/auth/login", json={"username": "cookieuser", "password": PW})
         assert r.status_code == 200 and "secure" not in r.headers["set-cookie"].lower()
-        auth._login_attempts.clear()
+        auth.reset_login_limits()
+        r = c.post("/api/auth/login", json={"username": "cookieuser", "password": PW}, headers={"X-Forwarded-Proto": "https"})
+        assert r.status_code == 200 and "secure" not in r.headers["set-cookie"].lower()      # only a proxy in TRUSTED_PROXIES may say so (S-SESS-2)
+        monkeypatch.setattr(auth, "PROXIES", Proxies.parse("192.168.1.0/24")[0])
         r = c.post("/api/auth/login", json={"username": "cookieuser", "password": PW}, headers={"X-Forwarded-Proto": "https"})
         assert r.status_code == 200 and "secure" in r.headers["set-cookie"].lower()
         r = c.post("/api/auth/login", json={"username": "cookieuser", "password": PW}, headers={"X-Forwarded-Proto": "http"})
@@ -328,4 +332,4 @@ def test_the_session_cookie_is_https_only_behind_an_https_proxy(authed):
     finally:
         for u in authed.get("/api/users").json()["users"]:
             authed.delete(f"/api/users/{u['id']}")
-        auth._login_attempts.clear()
+        auth.reset_login_limits()

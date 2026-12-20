@@ -15,7 +15,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY browser-extension ./browser-extension
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY model-hub.sh /usr/local/bin/model-hub
+RUN chmod +x /entrypoint.sh /usr/local/bin/model-hub \
+    && python -c "import app.aon_signin as s; print('aon_signin', s.SPEC_VERSION)"
 
 ARG VERSION=dev
 ENV MODELHUB_VERSION=$VERSION
@@ -34,4 +36,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -f http://localhost:8420/api/health || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8420"]
+# --no-proxy-headers: uvicorn would otherwise take the client address from X-Forwarded-For sent by 127.0.0.1, and a
+# Cloudflare tunnel on the same host would make internet traffic look local. TRUSTED_PROXIES decides instead (S-NET-*).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8420", "--no-proxy-headers"]

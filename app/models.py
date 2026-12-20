@@ -510,6 +510,7 @@ class AppUser(SQLModel, table=True):
     password_hash: str
     role: str = "member"
     source: str = "local"                  # local, ldap or oidc: where this account's identity is proved
+    external_id: Optional[str] = None      # oidc: "<issuer>|<sub>", bound at the first single sign-on, so a renamed outside account cannot take this one over
     group_id: Optional[int] = None         # an access group that narrows what this role may do
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
@@ -523,6 +524,15 @@ class AccessGroup(SQLModel, table=True):
     own_only: bool = False                 # its logins see and change only the queue entries they made themselves
     needs_review: bool = False             # what its logins add to the queue waits on hold until the administrator approves it
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class AuthSession(SQLModel, table=True):
+    """A browser session (AoN Sign-In Spec S-SESS-1..5). Only the SHA-256 of the cookie's random token is kept."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    token_hash: str = Field(index=True, unique=True)
+    username: str = Field(index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    expires_at: float = 0                  # unix time
 
 
 class UserSecurity(SQLModel, table=True):

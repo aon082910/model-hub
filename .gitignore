@@ -7,6 +7,6 @@ venv/
 # local test/dev volumes
 data/
 config/
-testdata/
+/testdata/
 testconfig/
 ollama-data/

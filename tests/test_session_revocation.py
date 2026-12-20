@@ -1,11 +1,11 @@
-"""Sessions end when the password changes or the administrator signs everyone out; first-run setup is single-shot."""
+"""Sessions end when the password changes or the administrator signs everyone out; first-run setup is single-shot.
+Sessions are random tokens and only their SHA-256 is stored (AoN Sign-In S-SESS-1..5)."""
 import os
 import stat
 import threading
 
 from starlette.testclient import TestClient
 
-ADMIN = ("rev-admin", "revocation admin password")
 
 
 def _fresh(client_fixture):
@@ -20,18 +20,8 @@ def _login(c, user, pw):
 
 
 def _ensure_admin(client):
-    st = client.get("/api/auth/status").json()
-    if not st["configured"]:
-        r = client.post("/api/auth/setup", json={"username": ADMIN[0], "password": ADMIN[1]})
-        assert r.status_code == 200, r.text
-        return ADMIN
-    # another test file made the admin; reuse it
-    from tests.conftest import KNOWN_ACCOUNTS
-    for u, p in [ADMIN, *KNOWN_ACCOUNTS]:
-        c = _fresh(client)
-        if c.post("/api/auth/login", json={"username": u, "password": p}).status_code == 200:
-            return u, p
-    raise RuntimeError("no known admin account")
+    from tests.conftest import ADMIN, admin_password
+    return ADMIN, admin_password(client)
 
 
 def test_password_change_ends_other_sessions_but_not_this_one(client):
@@ -69,14 +59,58 @@ def test_old_style_and_forged_tokens_are_refused(client):
     from app.auth import _secret_key, SESSION_COOKIE
     user, pw = _ensure_admin(client)
     exp = int(time.time()) + 3600
-    old_payload = f"{user}:{exp}"
-    old_sig = hmac.new(_secret_key(), old_payload.encode(), hashlib.sha256).hexdigest()
-    c = _fresh(client)
-    c.cookies.set(SESSION_COOKIE, f"{old_payload}:{old_sig}")
-    assert c.get("/api/settings").status_code == 401       # tokens without a stamp no longer work
+    for payload in (f"{user}:{exp}", f"{user}:{exp}:abc"):       # Model Hub 1.x signed cookies no longer sign anyone in
+        sig = hmac.new(_secret_key(), payload.encode(), hashlib.sha256).hexdigest()
+        c = _fresh(client)
+        c.cookies.set(SESSION_COOKIE, f"{payload}:{sig}")
+        assert c.get("/api/settings").status_code == 401
     d = _fresh(client)
-    d.cookies.set(SESSION_COOKIE, f"{user}:{exp}:abc:deadbeef")
+    d.cookies.set(SESSION_COOKIE, "A" * 43)
     assert d.get("/api/settings").status_code == 401
+
+
+def test_only_the_token_hash_is_stored_and_a_new_token_is_made_at_each_sign_in(client):
+    from sqlmodel import Session, select
+    from app.aon_signin import hash_token
+    from app.auth import SESSION_COOKIE
+    from app.db import engine
+    from app.models import AuthSession
+    user, pw = _ensure_admin(client)
+    a = _fresh(client)
+    a.cookies.set(SESSION_COOKIE, "fixated-token-value")
+    token = _login(a, user, pw).cookies.get(SESSION_COOKIE)
+    assert token != "fixated-token-value" and len(token) == 43      # 32 random bytes, base64url (S-SESS-1, S-SESS-5)
+    with Session(engine) as s:
+        rows = s.exec(select(AuthSession).where(AuthSession.username == user)).all()
+        assert hash_token(token) in {r.token_hash for r in rows}
+        assert all(r.token_hash != token for r in rows)
+    assert _login(_fresh(client), user, pw).cookies.get(SESSION_COOKIE) != token
+
+
+def test_signing_out_ends_the_session_on_the_server(client):
+    from app.auth import SESSION_COOKIE
+    user, pw = _ensure_admin(client)
+    a = _fresh(client)
+    _login(a, user, pw)
+    token = a.cookies.get(SESSION_COOKIE)
+    assert a.post("/api/auth/logout").status_code == 200
+    b = _fresh(client)
+    b.cookies.set(SESSION_COOKIE, token)                           # a copy of the cookie is useless after signing out
+    assert b.get("/api/settings").status_code == 401
+
+
+def test_a_removed_login_does_not_come_back_with_a_new_account_of_the_same_name(client):
+    from tests.conftest import ensure_authenticated
+    admin = ensure_authenticated(client)
+    assert admin.post("/api/users", json={"username": "rev-gone", "password": "member password one", "role": "member"}).status_code == 200
+    m = _fresh(client)
+    _login(m, "rev-gone", "member password one")
+    uid = [u for u in admin.get("/api/users").json()["users"] if u["username"] == "rev-gone"][0]["id"]
+    admin.delete(f"/api/users/{uid}")
+    assert admin.post("/api/users", json={"username": "rev-gone", "password": "member password two", "role": "member"}).status_code == 200
+    assert m.get("/api/library/models").status_code == 401
+    uid = [u for u in admin.get("/api/users").json()["users"] if u["username"] == "rev-gone"][0]["id"]
+    admin.delete(f"/api/users/{uid}")
 
 
 def test_member_password_change_signs_out_that_members_other_browsers(client):
@@ -109,24 +143,42 @@ def test_secret_key_file_is_owner_only_and_stable():
         assert stat.S_IMODE(os.stat(SECRET_KEY_PATH).st_mode) == 0o600
 
 
-def test_client_ip_uses_proxy_header_only_when_asked(monkeypatch):
+def test_client_address_comes_from_forwarding_headers_only_behind_a_trusted_proxy(monkeypatch):
     from types import SimpleNamespace
-    from app.auth import client_ip
-    req = SimpleNamespace(client=SimpleNamespace(host="172.18.0.2"), headers={"x-forwarded-for": "6.6.6.6, 203.0.113.9"})
-    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
-    assert client_ip(req) == "172.18.0.2"
-    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
-    assert client_ip(req) == "203.0.113.9"      # last hop is the one the proxy added; the client cannot forge it
+    from app import auth
+    from app.aon_signin import Proxies
+    req = SimpleNamespace(client=SimpleNamespace(host="172.18.0.2"), headers={"x-forwarded-for": "6.6.6.6, 203.0.113.9"},
+                          url=SimpleNamespace(scheme="http"))
+    monkeypatch.setattr(auth, "PROXIES", Proxies())
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")             # the old switch is no longer read
+    assert auth.client_ip(req) == "172.18.0.2"
+    assert auth.is_local(req) is False                             # forwarded by something not trusted: never local (S-NET-4)
+    monkeypatch.setattr(auth, "PROXIES", Proxies.parse("172.18.0.0/16")[0])
+    assert auth.client_ip(req) == "203.0.113.9"                    # last hop is the one the proxy added; the client cannot forge it
+    assert auth.is_local(req) is False
+    lan = SimpleNamespace(client=SimpleNamespace(host="::ffff:192.168.1.21"), headers={}, url=SimpleNamespace(scheme="http"))
+    assert auth.client_ip(lan) == "192.168.1.21" and auth.is_local(lan) is True
 
 
-def test_setup_runs_once_even_when_two_requests_race(tmp_path, monkeypatch):
-    from sqlmodel import Session
-    from app.routers import auth_router
-    from app.db import engine
-    from app.settings_store import get_setting, set_setting
-    with Session(engine) as s:
-        saved = {k: get_setting(s, k) for k in ("auth_username", "auth_password_hash")}
-        for k in saved:
-            set_setting(s, k, None) if False else None
-    # Can't blank a configured app safely here; check the lock exists and refuses a second setup.
-    assert isinstance(auth_router._setup_lock, type(threading.Lock()))
+def test_setup_runs_once_even_when_two_requests_race():
+    from app.aon_signin import SetupBusyError, SetupCode
+    seen = []
+    code = SetupCode(seen.append)
+    started, release = threading.Event(), threading.Event()
+    results = []
+
+    def slow_save():
+        started.set()
+        release.wait(5)
+
+    t = threading.Thread(target=lambda: results.append(code.use(seen[-1], slow_save)))
+    t.start()
+    started.wait(5)
+    try:
+        code.use(seen[-1], lambda: None)
+        raise AssertionError("a second claim with the same code must not run")
+    except SetupBusyError:
+        pass
+    release.set()
+    t.join(5)
+    assert results == [True] and code.use(seen[-1]) is False       # used up once

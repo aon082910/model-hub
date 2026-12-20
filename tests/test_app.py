@@ -54,20 +54,73 @@ def test_protected_endpoint_blocked_before_login(client):
 
 
 # ---------- setup / login ----------
+# The administrator is AUTH_USERNAME ("admin" in tests) with no password. The first login needs the setup code
+# from the log (tests read it from the announce callback) and a request from the local network.
 
-def test_setup_rejects_short_password(client):
-    r = client.post("/api/auth/setup", json={"username": "admin", "password": "short"})
-    assert r.status_code == 400
+def _claim(client, code, password=ADMIN_PASSWORD, repeat=None):
+    return client.post("/api/auth/setup", json={"code": code, "password": password, "password_repeat": password if repeat is None else repeat})
+
+
+def test_status_names_the_administrator_but_never_shows_the_code(client):
+    from tests.conftest import setup_code
+    code = setup_code(client)
+    r = client.get("/api/auth/status")
+    body = r.json()
+    assert body["configured"] is False and body["username"] == "admin" and body["local"] is True
+    assert code not in r.text and code.replace("-", "") not in r.text
+    assert code not in client.get("/").text
+
+
+def test_setup_rejects_short_password_and_keeps_the_code(client):
+    from tests.conftest import setup_code
+    code = setup_code(client)
+    assert _claim(client, code, "short").status_code == 400
+    assert _claim(client, code, ADMIN_PASSWORD, repeat="not the same password").status_code == 400
+    assert setup_code(client) == code                           # a refused password does not use the code up (S-SETUP-9)
+
+
+def test_setup_needs_the_right_code_and_the_local_network(client):
+    from app import auth
+    from tests.conftest import TEST_PEER, setup_code
+    code = setup_code(client)
+    wrong = "0000-0000-0000-0000" if code != "0000-0000-0000-0000" else "1111-1111-1111-1111"
+    assert _claim(client, wrong).status_code == 401
+    # a Cloudflare tunnel on the same host: the peer is the Docker bridge, with forwarding headers -> not local
+    r = client.post("/api/auth/setup", json={"code": code, "password": ADMIN_PASSWORD, "password_repeat": ADMIN_PASSWORD},
+                    headers={"Cf-Connecting-IP": "198.51.100.7", "X-Forwarded-For": "198.51.100.7"})
+    assert r.status_code == 403
+    TEST_PEER[0] = "203.0.113.20"                                 # an internet address
+    try:
+        assert _claim(client, code).status_code == 403
+        assert client.get("/api/auth/status").json()["local"] is False
+    finally:
+        TEST_PEER[0] = "192.168.1.50"
+    auth.reset_login_limits()
+
+
+def test_setup_from_another_site_is_refused(client):
+    from tests.conftest import setup_code
+    r = client.post("/api/auth/setup", json={"code": setup_code(client), "password": ADMIN_PASSWORD, "password_repeat": ADMIN_PASSWORD},
+                    headers={"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"})
+    assert r.status_code == 403
 
 
 def test_setup_creates_account(client):
-    r = client.post("/api/auth/setup", json={"username": "admin", "password": ADMIN_PASSWORD})
-    assert r.status_code == 200
-    assert client.get("/api/auth/status").json()["configured"] is True
+    from tests.conftest import setup_code
+    r = _claim(client, setup_code(client))
+    assert r.status_code == 200, r.text
+    assert client.get("/api/auth/status").json() == {"configured": True, "sso": False, "sso_name": "Single sign-on"}
+    from sqlmodel import Session
+    from app.db import engine
+    from app.settings_store import get_setting
+    with Session(engine) as s:
+        assert get_setting(s, "auth_password_hash").startswith("$argon2id$v=19$m=19456,t=2,p=1$")
+    assert client.get("/api/settings").status_code == 200     # setting the password signs in
+    client.post("/api/auth/logout")
 
 
 def test_setup_twice_rejected(client):
-    r = client.post("/api/auth/setup", json={"username": "admin", "password": ADMIN_PASSWORD})
+    r = _claim(client, "0000-0000-0000-0000")
     assert r.status_code == 409
 
 
@@ -82,42 +135,47 @@ def test_login_success_grants_session(client):
     r = client.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
     assert r.status_code == 200
     assert "modelhub_session" in r.cookies
+    cookie = r.headers["set-cookie"]
+    assert "HttpOnly" in cookie and "SameSite=lax" in cookie.replace("Lax", "lax") and "Path=/" in cookie
     # the client persists cookies across requests from here on
     assert client.get("/api/settings").status_code == 200
 
 
 # ---------- login rate limiting ----------
-# Exercised as a unit test against app.auth directly rather than through the
-# shared `client` fixture: TestClient requests all share the same fake client
-# IP, so tripping the limiter via HTTP here would lock out every later test
-# in this file that logs in with the same client.
+# 10 failures in 15 minutes per client address and user name (S-RATE-1); a success clears it (S-RATE-2).
+# Exercised through HTTP from addresses of their own, so the shared client is never locked out.
 
 def test_login_rate_limit_trips_after_max_attempts():
+    from starlette.testclient import TestClient
     from app import auth
-    key = "test-rate-limit-ip"
-    auth.clear_login_attempts(key)
+    from app.main import app
+    from tests.conftest import TEST_PEER
+    TEST_PEER[0] = "192.168.1.61"
     try:
-        for _ in range(auth.LOGIN_MAX_ATTEMPTS):
-            assert auth.check_login_rate_limit(key) is None
-            auth.record_failed_login(key)
-        retry_after = auth.check_login_rate_limit(key)
-        assert retry_after is not None and retry_after > 0
+        c = TestClient(app)
+        for _ in range(10):
+            assert c.post("/api/auth/login", json={"username": "admin", "password": "wrong password"}).status_code == 401
+        r = c.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
+        assert r.status_code == 429 and int(r.headers["Retry-After"]) > 0          # even the right password waits
+        assert c.post("/api/auth/login", json={"username": "someone-else", "password": "x"}).status_code == 401   # another name is not blocked
+        TEST_PEER[0] = "192.168.1.62"
+        assert TestClient(app).post("/api/auth/login", json={"username": "admin", "password": "wrong password"}).status_code == 401   # nor another address
     finally:
-        auth.clear_login_attempts(key)
+        TEST_PEER[0] = "192.168.1.50"
+        auth.reset_login_limits()
 
 
 def test_login_rate_limit_cleared_on_success():
     from app import auth
-    key = "test-rate-limit-ip-2"
-    auth.clear_login_attempts(key)
-    try:
-        for _ in range(auth.LOGIN_MAX_ATTEMPTS):
-            auth.record_failed_login(key)
-        assert auth.check_login_rate_limit(key) is not None
-        auth.clear_login_attempts(key)
-        assert auth.check_login_rate_limit(key) is None
-    finally:
-        auth.clear_login_attempts(key)
+    key = "192.168.1.63|admin"
+    auth.reset_login_limits()
+    for _ in range(9):
+        auth.LIMITER.fail(key)
+    assert not auth.LIMITER.blocked(key)
+    auth.LIMITER.success(key)
+    auth.LIMITER.fail(key)
+    assert not auth.LIMITER.blocked(key)
+    auth.reset_login_limits()
 
 
 # ---------- settings: reserved keys never leak ----------

@@ -2,99 +2,116 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlmodel import Session, select
 
-import threading
-
 from app import signin
 
 from app.db import get_session
 from app.settings_store import get_setting, set_setting
 from app.auth import (
-    is_configured, hash_password, verify_password, make_session_token, session_stamp, sign_out_everyone,
-    client_ip as _client_ip,
-    SESSION_COOKIE, SESSION_TTL_SECONDS, ensure_extension_api_key,
-    check_login_rate_limit, record_failed_login, clear_login_attempts,
+    admin_name, authenticate, check_write, claim, ensure_setup, ensure_extension_api_key, is_configured, is_local, login_key,
+    new_session, end_session, end_user_sessions, sign_out_everyone, set_session_cookie, clear_session_cookie,
+    hash_password, verify_password, password_problem, client_ip as _client_ip,
+    ClaimError, SetupBusyError, LIMITER, LIMIT_WAIT_SECONDS, SSO_LIMIT_NAME, SESSION_COOKIE,
 )
 from app.models import AppUser
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
-_setup_lock = threading.Lock()   # first-run setup must create exactly one admin, even with two requests at once
+
+
+def _too_many() -> HTTPException:
+    return HTTPException(429, "Too many tries. Wait 15 minutes and try again.", headers={"Retry-After": str(LIMIT_WAIT_SECONDS)})
+
+
+def _same_site(request: Request) -> None:
+    """Sign-in and setup are public paths, so the gate does not check them: refuse a cross-site post here (S-CSRF-4, 1, 6, 2)."""
+    if not check_write(request):
+        raise HTTPException(403, "Cross-site request refused")
 
 
 @router.get("/status")
-def status(session: Session = Depends(get_session)):
-    return {"configured": is_configured(session), "sso": signin.oidc_enabled(session), "sso_name": (get_setting(session, "oidc_name", "") or "Single sign-on")[:40]}
+def status(request: Request, session: Session = Depends(get_session)):
+    unclaimed = ensure_setup(session)
+    out = {"configured": not unclaimed, "sso": signin.oidc_enabled(session), "sso_name": (get_setting(session, "oidc_name", "") or "Single sign-on")[:40]}
+    if unclaimed:
+        out.update({"username": admin_name(session), "local": is_local(request)})    # the setup screen shows the name and says where to come from
+    return out
 
 
 @router.post("/setup")
-def setup(payload: dict, session: Session = Depends(get_session)):
-    """First-run only: creates the single admin account. Refuses once one exists --
-    use /api/auth/login (and change the password from Settings) after that."""
-    username = payload.get("username") or ""
-    password = payload.get("password") or ""
-    if not isinstance(username, str) or not isinstance(password, str):
-        raise HTTPException(400, "Username and password must be text")
-    username = username.strip()
-    with _setup_lock:
-        if is_configured(session):
-            raise HTTPException(409, "Already configured")
-        if not username or len(password) < 8:
-            raise HTTPException(400, "Username required, password must be at least 8 characters")
-        set_setting(session, "auth_username", username)
-        set_setting(session, "auth_password_hash", hash_password(password))
+def setup(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
+    """First login only: sets the administrator's password. Needs the setup code from the container log and a request from
+    the local network (S-SETUP-2..9, S-NET-4). The administrator's name comes from AUTH_USERNAME and is not chosen here."""
+    _same_site(request)
+    if not ensure_setup(session):
+        raise HTTPException(409, "Already configured")
+    name = admin_name(session)
+    client = _client_ip(request)
+    if not is_local(request):
+        signin.audit(session, name, f"First-login setup refused: {client} is not on the local network")
+        raise HTTPException(403, "Set the first password from your home network: open Model Hub by its LAN address, not through a tunnel or proxy.")
+    key = login_key(request, name)
+    if LIMITER.blocked(key):
+        raise _too_many()
+    code, password, repeat = payload.get("code"), payload.get("password"), payload.get("password_repeat")
+    if not all(isinstance(x, str) for x in (code, password, repeat)):
+        raise HTTPException(400, "Setup code, password and the repeated password must be text")
+    try:
+        claimed = claim(session, code, password, repeat)
+    except ClaimError as e:
+        raise HTTPException(400, str(e))
+    except SetupBusyError:
+        raise HTTPException(409, "Another first-login is running. Try again in a moment.")
+    if not claimed:
+        LIMITER.fail(key)
+        signin.audit(session, name, f"Wrong first-login setup code from {client}")
+        raise HTTPException(401, "That setup code is not right. Copy the newest one from the container log.")
+    LIMITER.success(key)
     ensure_extension_api_key(session)
+    set_session_cookie(request, response, new_session(session, name))
+    signin.audit(session, name, f"First password set from {client}")
     return {"status": "ok"}
 
 
-def _start_session(request: Request, response, username: str, session: Session) -> None:
-    token = make_session_token(username, session_stamp(session, username))
-    # behind an HTTPS reverse proxy the cookie must travel only over HTTPS
-    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
-    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_TTL_SECONDS, httponly=True, samesite="lax", secure=secure)
+def _start_session(request: Request, response, username: str, session: Session) -> str:
+    token = new_session(session, username)
+    set_session_cookie(request, response, token)
+    return token
 
 
 @router.post("/login")
 def login(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
-    client_ip = _client_ip(request)
-    retry_after = check_login_rate_limit(client_ip)
-    if retry_after is not None:
-        raise HTTPException(
-            429, f"Too many login attempts. Try again in {retry_after} seconds.",
-            headers={"Retry-After": str(retry_after)},
-        )
+    _same_site(request)
+    ensure_setup(session)
+    client = _client_ip(request)
     username = payload.get("username") or ""
     password = payload.get("password") or ""
     if not isinstance(username, str) or not isinstance(password, str):
         raise HTTPException(400, "Username and password must be text")
-    stored_user = get_setting(session, "auth_username")
-    stored_hash = get_setting(session, "auth_password_hash")
-    is_admin = bool(stored_user and stored_hash and username == stored_user and verify_password(password, stored_hash))
-    if not is_admin:
+    key = login_key(request, username)
+    if LIMITER.blocked(key):
+        raise _too_many()
+    proved = authenticate(session, username, password) is not None
+    if not proved:
         member = session.exec(select(AppUser).where(AppUser.username == username)).first() if username else None
-        local = bool(member and (member.source or "local") == "local")
-        # verify against *something* either way, so a wrong user name takes as long as a wrong password
-        proved = bool(local and verify_password(password, member.password_hash))
-        if not proved and not local and username != stored_user:
+        if not (member and (member.source or "local") == "local") and username != admin_name(session):
             try:
                 proved = signin.ldap_authenticate(session, username, password) is not None     # a directory may know this person
             except signin.SignInError as e:
                 signin.audit(session, username, f"LDAP sign-in problem: {e}")
-        if not proved:
-            if not member:
-                verify_password(password, hash_password("not a real password"))
-            record_failed_login(client_ip)
-            signin.audit(session, username or "unknown", f"Failed sign-in as {signin._clean(username)} from {client_ip}")
-            raise HTTPException(401, "Invalid username or password")
+    if not proved:
+        LIMITER.fail(key)
+        signin.audit(session, username or "unknown", f"Failed sign-in as {signin._clean(username)} from {client}")
+        raise HTTPException(401, "Invalid username or password")
     if signin.totp_enabled(session, username):
         code = payload.get("code")
         if not code:
             return JSONResponse(status_code=401, content={"detail": "Enter the code from your authenticator app (or a backup code)", "totp_required": True})
         if not isinstance(code, str) or not signin.check_second_step(session, username, code):
-            record_failed_login(client_ip)
-            signin.audit(session, username, f"Wrong second-step code for {signin._clean(username)} from {client_ip}")
+            LIMITER.fail(key)
+            signin.audit(session, username, f"Wrong second-step code for {signin._clean(username)} from {client}")
             return JSONResponse(status_code=401, content={"detail": "That code is not right", "totp_required": True})
-    clear_login_attempts(client_ip)
+    LIMITER.success(key)
     _start_session(request, response, username, session)
-    signin.audit(session, username, f"Signed in from {client_ip}")
+    signin.audit(session, username, f"Signed in from {client}")
     return {"status": "ok"}
 
 
@@ -103,10 +120,8 @@ def oidc_start(request: Request, session: Session = Depends(get_session)):
     """Send the browser to the single sign-on provider."""
     if not signin.oidc_enabled(session):
         raise HTTPException(404, "Single sign-on is not set up")
-    client_ip = _client_ip(request)
-    retry_after = check_login_rate_limit(client_ip)
-    if retry_after is not None:
-        raise HTTPException(429, f"Too many login attempts. Try again in {retry_after} seconds.", headers={"Retry-After": str(retry_after)})
+    if LIMITER.blocked(login_key(request, SSO_LIMIT_NAME)):
+        raise _too_many()
     try:
         return RedirectResponse(signin.start(session, signin.redirect_uri(session, request)), status_code=302)
     except signin.SignInError as e:
@@ -116,19 +131,19 @@ def oidc_start(request: Request, session: Session = Depends(get_session)):
 @router.get("/oidc/callback")
 def oidc_callback(request: Request, code: str = "", state: str = "", error: str = "", session: Session = Depends(get_session)):
     client_ip = _client_ip(request)
-    retry_after = check_login_rate_limit(client_ip)
-    if retry_after is not None:
-        raise HTTPException(429, f"Too many login attempts. Try again in {retry_after} seconds.", headers={"Retry-After": str(retry_after)})
+    key = login_key(request, SSO_LIMIT_NAME)
+    if LIMITER.blocked(key):
+        raise _too_many()
     try:
         if error:
             raise signin.SignInError("The provider turned the sign-in down")
         user = signin.finish(session, code, state, signin.redirect_uri(session, request))
     except signin.SignInError as e:
-        record_failed_login(client_ip)
+        LIMITER.fail(key)
         signin.audit(session, "unknown", f"Failed single sign-on from {client_ip}: {e}")
         from urllib.parse import quote
         return RedirectResponse("/?sso_error=" + quote(str(e)[:200]), status_code=302)
-    clear_login_attempts(client_ip)
+    LIMITER.success(key)
     response = RedirectResponse("/", status_code=302)
     _start_session(request, response, user.username, session)
     signin.audit(session, user.username, f"Signed in with single sign-on from {client_ip}")
@@ -208,12 +223,14 @@ def change_own_password(payload: dict, request: Request, response: Response, ses
     if not row or not verify_password(payload.get("current_password") or "", row.password_hash):
         raise HTTPException(401, "Current password is incorrect")
     new_password = payload.get("new_password") or ""
-    if len(new_password) < 8:
-        raise HTTPException(400, "New password must be at least 8 characters")
+    why = password_problem(new_password)
+    if why:
+        raise HTTPException(400, why)
     row.password_hash = hash_password(new_password)
     session.add(row)
     session.commit()
-    _start_session(request, response, row.username, session)   # other sessions end; this one carries on
+    end_user_sessions(session, row.username, keep_token=request.cookies.get(SESSION_COOKIE))   # other sessions end; this one carries on (S-SESS-4)
+    signin.audit(session, row.username, "Password changed")
     return {"status": "ok"}
 
 
@@ -222,7 +239,8 @@ def logout(request: Request, response: Response, session: Session = Depends(get_
     user = getattr(request.state, "user", None) or {}
     if user.get("username"):
         signin.audit(session, user["username"], "Signed out")
-    response.delete_cookie(SESSION_COOKIE)
+    end_session(session, request.cookies.get(SESSION_COOKIE))
+    clear_session_cookie(request, response)
     return {"status": "ok"}
 
 
@@ -239,13 +257,18 @@ def logout_all(request: Request, response: Response, session: Session = Depends(
 
 @router.post("/change-password")
 def change_password(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
+    """The administrator's own password."""
+    if (getattr(request.state, "user", None) or {}).get("role") != "admin":
+        raise HTTPException(403, "Only the administrator can do that.")
     stored_hash = get_setting(session, "auth_password_hash")
     if not stored_hash or not verify_password(payload.get("current_password") or "", stored_hash):
         raise HTTPException(401, "Current password is incorrect")
     new_password = payload.get("new_password") or ""
-    if len(new_password) < 8:
-        raise HTTPException(400, "New password must be at least 8 characters")
+    why = password_problem(new_password)
+    if why:
+        raise HTTPException(400, why)
     set_setting(session, "auth_password_hash", hash_password(new_password))
-    user = getattr(request.state, "user", None) or {}
-    _start_session(request, response, user.get("username") or get_setting(session, "auth_username"), session)
+    name = admin_name(session)
+    end_user_sessions(session, name, keep_token=request.cookies.get(SESSION_COOKIE))   # other sessions end; this one carries on (S-SESS-4)
+    signin.audit(session, name, "Password changed")
     return {"status": "ok"}
