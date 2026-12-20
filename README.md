@@ -26,6 +26,7 @@ Image: [allornothing/model-hub](https://hub.docker.com/r/allornothing/model-hub)
 | `AUTH_USERNAME` | `aon0829` | Name of the administrator account (first start only) |
 | `TRUSTED_PROXIES` | empty | Your reverse proxy or Cloudflare tunnel, for example `172.17.0.1` |
 | `CORS_ORIGINS` | empty | Other origins allowed to make changes with your sign-in (rarely needed) |
+| `AUTH_PROXY_HEADER` | empty | Optional: sign in by a header from your proxy, for example `Remote-User` from Authelia's forward auth (needs `TRUSTED_PROXIES`) |
 
 ## First run
 
@@ -37,12 +38,15 @@ Image: [allornothing/model-hub](https://hub.docker.com/r/allornothing/model-hub)
 
 ## Sign-in
 
-Model Hub follows the AoN Sign-In Spec 1.0.2. No password ships with the app. Passwords are stored as argon2id, sessions as hashes. Ten wrong tries in 15 minutes block that address and user name for the rest of the 15 minutes.
+Model Hub follows the AoN Sign-In Spec 2.0.0. No password ships with the app. Passwords are stored as argon2id, sessions as hashes. Ten wrong tries in 15 minutes block that address and user name for the rest of the 15 minutes.
 
 - **Forgot the administrator password:** run `docker exec ModelHub model-hub reset-password`. It clears the password, signs the administrator out everywhere and removes its two-step sign-in. The log then shows a new setup code; set a new password as on the first run.
 - **Behind a reverse proxy or Cloudflare tunnel:** set `TRUSTED_PROXIES` to the proxy's address. Without it, the proxy's own address is used for the login limit, the session cookie is not marked secure, and the first password cannot be set through the proxy. The proxy must pass the public host name through unchanged (cloudflared does unless you set an HTTP host header override).
-- **Other logins:** add them in Settings → People: a password here, or single sign-on or the directory (LDAP). Single sign-on and LDAP logins are never the administrator. A single sign-on login is tied to one account at the provider at its first sign-in.
-- **Two-step sign-in:** any login can add an authenticator app in Settings; eight single-use backup codes are shown once and only their hashes are kept.
+- **Other logins:** add them in Settings → People: a password here, or single sign-on or the directory (LDAP). Single sign-on and LDAP logins are never the administrator. A single sign-on login is tied to one account at the provider (its issuer and subject) at its first sign-in; after that, only that account can use it, even if it is renamed at the provider. New accounts are made at the first sign-in only if you switch that on (off by default for both).
+- **Single sign-on (OpenID Connect, for example Authelia):** in Settings → Sign-in security, enter the provider's address, the client id and secret, and the callback address exactly as registered at the provider (`https://<your Model Hub address>/api/auth/oidc/callback`). Register the client with PKCE (S256), the scopes `openid profile email` and the secret sent in the form body (`client_secret_post`). The provider must use https. Model Hub does not ask for its own second step after single sign-on: let the provider ask for one.
+- **Two-step sign-in:** password logins (the administrator, local and LDAP logins) can add an authenticator app in Settings. After the password, the sign-in waits up to 5 minutes for a code; five wrong codes and the password is needed again. Ten single-use backup codes are shown once and only their hashes are kept; you can make a new set (with your password and a code). Turning it off needs your password and a code.
+- **Sign-in by a proxy header:** with `AUTH_PROXY_HEADER` and `TRUSTED_PROXIES` both set, a request from the trusted proxy whose header names an existing login is signed in as that login (the administrator too). Nothing else can set that header, and it never makes a login. Leave it empty unless your proxy (Authelia forward auth, Tailscale) checks everyone first.
+- **Upgrading from 3.0:** single sign-on needs its callback address in Settings (a saved public address is turned into one on the first start). Backup codes from 3.0 keep working until used; make a new set, as the new codes are much harder to guess. If `AUTH_PASSWORD` is still set and still matches the administrator's password, that password is cleared at start: remove the variable and set a new password with the setup code from the log.
 - **Upgrading from 1.x:** existing passwords keep working and are re-hashed at the next sign-in. Everyone signs in once again after the upgrade. `AUTH_PASSWORD` and `TRUST_PROXY_HEADERS` are no longer read; remove them from the template. Back up `/config` first: after the re-hash an older Model Hub cannot read the new password hashes.
 
 ## Help

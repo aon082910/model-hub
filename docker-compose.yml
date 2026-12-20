@@ -27,6 +27,9 @@ services:
       - AUTH_USERNAME=aon0829
       # Your reverse proxy's address, if any (IPs or CIDRs, comma separated).
       - TRUSTED_PROXIES=
+      # Optional: sign in by a header from that proxy, such as Remote-User from
+      # Authelia's forward auth (only logins that exist; needs TRUSTED_PROXIES).
+      - AUTH_PROXY_HEADER=
       # Optional: path *inside the container* to a headless slicer CLI binary
       # for exact print-time/filament estimates. Leave unset to use the
       # built-in volumetric estimate instead.

@@ -536,13 +536,14 @@ class AuthSession(SQLModel, table=True):
 
 
 class UserSecurity(SQLModel, table=True):
-    """The second sign-in step of an account (the administrator's included, by user name): an authenticator-app secret and hashed single-use backup codes."""
+    """The second sign-in step of a password account (the administrator's included, by user name): an authenticator-app secret and hashed single-use backup codes (S-2FA-1 to S-2FA-4)."""
     id: Optional[int] = Field(default=None, primary_key=True)
     username: str = Field(index=True, unique=True)
     totp_secret: Optional[str] = None
     totp_enabled: bool = False
     last_counter: int = 0                  # the newest code step used, so a code cannot be used twice
     backup_json: Optional[str] = None      # sha256 hashes of the unused backup codes
+    backup_v2: Optional[bool] = None       # True: a set of 80-bit codes (spec 2.0); None on rows from 3.0 and older (8 hex characters, kept until used)
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 

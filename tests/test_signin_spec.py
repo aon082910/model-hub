@@ -1,4 +1,4 @@
-"""Model Hub on the AoN Sign-In Spec 1.0.2: old hashes, reset-password, the cross-site check, proxies, retired settings,
+"""Model Hub on the AoN Sign-In Spec (1.0 rules; 2.0 single sign-on and second step are in test_signin_v2.py): old hashes, reset-password, the cross-site check, proxies, retired settings,
 and the paths that work without a browser sign-in. The shared conformance cases run from app/aon_signin."""
 import base64
 import hashlib
@@ -15,7 +15,9 @@ from starlette.testclient import TestClient
 from app import auth, signin
 from app.db import engine
 from app.models import AppUser, AuthSession, Model3D, UserSecurity
+from app.aon_signin import new_totp_secret, totp_code
 from app.settings_store import get_setting, set_setting
+from tests.oidc_fake import FakeProvider, begin, settings as sso_settings
 from tests.conftest import ADMIN, CODES, TEST_PEER, admin_password, ensure_authenticated, setup_code
 
 PW = "a long enough password"
@@ -102,10 +104,10 @@ def test_a_wrong_password_fails_on_every_route_that_asks_for_one(authed, member)
     assert _login(m, member, PW).status_code == 200
     assert m.post("/api/auth/me/password", json={"current_password": "wrong password!!", "new_password": "another long password"}).status_code == 401
     begun = m.post("/api/auth/2fa/begin").json()
-    m.post("/api/auth/2fa/enable", json={"code": signin.code_at(begun["secret"])})
+    m.post("/api/auth/2fa/enable", json={"code": totp_code(begun["secret"])})
     with Session(engine) as s:
         counter = signin.security_row(s, member).last_counter
-    assert m.post("/api/auth/2fa/disable", json={"password": "wrong password!!", "code": signin._code(begun["secret"], counter + 1)}).status_code == 401
+    assert m.post("/api/auth/2fa/disable", json={"password": "wrong password!!", "code": totp_code(begun["secret"], (counter + 1) * 30)}).status_code == 401
     assert m.post("/api/auth/change-password", json={"current_password": admin_pw, "new_password": "another long password"}).status_code == 403   # not theirs
     assert _login(_fresh(), ADMIN, admin_pw).status_code == 200
 
@@ -126,7 +128,7 @@ def test_reset_password_clears_the_administrator_and_the_server_prints_a_new_cod
     other = _fresh()
     assert _login(other, ADMIN, admin_pw).status_code == 200
     with Session(engine) as s:
-        s.add(UserSecurity(username=ADMIN, totp_secret=signin.new_secret(), totp_enabled=True))
+        s.add(UserSecurity(username=ADMIN, totp_secret=new_totp_secret(), totp_enabled=True))
         s.commit()
     before = len(CODES)
     assert main(["reset-password"]) == 0
@@ -151,13 +153,13 @@ def test_reset_password_clears_the_administrator_and_the_server_prints_a_new_cod
     ensure_authenticated(authed)
 
 
-def test_auth_password_no_longer_makes_an_account(monkeypatch, caplog):
-    monkeypatch.setenv("AUTH_PASSWORD", "a password in the template")
+def test_retired_settings_are_named_in_the_log(monkeypatch, caplog):
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+    monkeypatch.setenv("AUTH_PROXY_HEADER", "Remote-User")
     with caplog.at_level("WARNING"):
         auth.warn_retired_settings()
     text = caplog.text
-    assert "AUTH_PASSWORD is no longer read" in text and "TRUSTED_PROXIES" in text and "a password in the template" not in text
+    assert "TRUST_PROXY_HEADERS is no longer read" in text and "AUTH_PROXY_HEADER is set but TRUSTED_PROXIES is empty" in text
 
 
 def test_the_administrator_name_is_seeded_once(monkeypatch):
@@ -241,97 +243,81 @@ def test_secure_cookie_and_client_address_only_from_a_trusted_proxy(authed, monk
         assert "198.51.100.9" in last.summary                                              # the address the proxy reports
 
 
-def test_the_single_sign_on_return_address_ignores_untrusted_forwarding_headers(authed, monkeypatch):
-    from types import SimpleNamespace
+def test_the_single_sign_on_return_address_is_the_setting_never_the_request(authed, monkeypatch):
+    """S-OIDC-9: the redirect_uri is the configured address, even from a trusted proxy that names another host."""
     from app.aon_signin import Proxies
-    req = SimpleNamespace(client=SimpleNamespace(host="192.168.1.50"), headers={"x-forwarded-host": "evil.example", "x-forwarded-proto": "https", "host": "hub.lan:8420"},
-                          url=SimpleNamespace(scheme="http", netloc="hub.lan:8420"))
-    with Session(engine) as s:
-        set_setting(s, "oidc_public_url", "")
-        monkeypatch.setattr(auth, "PROXIES", Proxies())
-        assert signin.redirect_uri(s, req) == "http://hub.lan:8420/api/auth/oidc/callback"
-        monkeypatch.setattr(auth, "PROXIES", Proxies.parse("192.168.1.0/24")[0])
-        assert signin.redirect_uri(s, req) == "https://evil.example/api/auth/oidc/callback"
+    idp = FakeProvider({"sub": "s-1"})
+    monkeypatch.setattr(httpx, "get", idp.get)
+    monkeypatch.setattr(auth, "PROXIES", Proxies.parse("192.168.1.0/24")[0])
+    authed.put("/api/settings", json=sso_settings())
+    try:
+        c = TestClient(_app(), headers={"x-forwarded-host": "evil.example", "x-forwarded-proto": "https", "x-forwarded-for": "192.168.1.7", "host": "hub.lan:8420"})
+        _, q = begin(c)
+        assert q["redirect_uri"] == "https://hub.example/api/auth/oidc/callback"
+        authed.put("/api/settings", json={"oidc_redirect_url": ""})
+        assert _fresh().get("/api/auth/status").json()["sso"] is False                       # no callback address: no single sign-on
+        assert _fresh().get("/api/auth/oidc/start", follow_redirects=False).status_code == 404
+        # 3.0 kept a public address instead: its callback address is saved once at start
+        authed.put("/api/settings", json={"oidc_public_url": "https://models.example.org/"})
+        with Session(engine) as s:
+            signin.upgrade_settings(s)
+            assert get_setting(s, "oidc_redirect_url") == "https://models.example.org/api/auth/oidc/callback"
+    finally:
+        authed.put("/api/settings", json={"oidc_issuer": "", "oidc_client_id": "", "oidc_redirect_url": "", "oidc_public_url": ""})
+        signin.reset_oidc()
 
 
-# ---------------------------------------------------------------- single sign-on: no takeover, nonce (spec item 10, S-OIDC-1)
-DISCOVERY = {"issuer": "https://idp.example", "authorization_endpoint": "https://idp.example/authorize", "token_endpoint": "https://idp.example/token", "userinfo_endpoint": "https://idp.example/userinfo"}
-
-
-def _jwt(claims: dict) -> str:
-    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
-    return f"{enc({'alg': 'RS256'})}.{enc(claims)}.c2ln"
-
-
-class Idp:
-    def __init__(self, info):
-        self.info, self.id_claims = info, None
-
-    def get(self, url, **kw):
-        if url.endswith("/.well-known/openid-configuration"):
-            return httpx.Response(200, json=DISCOVERY)
-        return httpx.Response(200, json=self.info)
-
-    def post(self, url, **kw):
-        body = {"access_token": "at-1", "token_type": "Bearer"}
-        if self.id_claims is not None:
-            body["id_token"] = _jwt(self.id_claims)
-        return httpx.Response(200, json=body)
-
-
+# ---------------------------------------------------------------- single sign-on: no takeover, nonce (S-OIDC-5, S-OIDC-7)
 @pytest.fixture()
 def sso(authed, monkeypatch):
-    idp = Idp({"sub": "s-1", "preferred_username": "olga"})
+    idp = FakeProvider({"sub": "s-1", "preferred_username": "olga"})
     monkeypatch.setattr(httpx, "get", idp.get)
     monkeypatch.setattr(httpx, "post", idp.post)
-    authed.put("/api/settings", json={"oidc_issuer": "https://idp.example", "oidc_client_id": "modelhub", "oidc_auto_create": "", "oidc_role": "member"})
+    authed.put("/api/settings", json=sso_settings(oidc_issuer="https://idp.example", oidc_auto_create="", oidc_role="member"))
     yield idp
-    authed.put("/api/settings", json={"oidc_issuer": "", "oidc_client_id": "", "oidc_auto_create": "", "oidc_role": ""})
+    authed.put("/api/settings", json={"oidc_issuer": "", "oidc_client_id": "", "oidc_redirect_url": "", "oidc_auto_create": "", "oidc_role": ""})
     for u in authed.get("/api/users").json()["users"]:
         if u["username"] in ("olga", "olga2"):
             authed.delete(f"/api/users/{u['id']}")
-    signin._states.clear()
-    signin._discovery.clear()
+    signin.reset_oidc()
     auth.reset_login_limits()
 
 
-def _sso_sign_in(idp=None, nonce_ok=True):
+def _sso_sign_in(idp, nonce_ok=True):
     c = _fresh()
-    r = c.get("/api/auth/oidc/start", follow_redirects=False)
-    q = {k: v[0] for k, v in parse_qs(urlparse(r.headers["location"]).query).items()}
-    if idp is not None and idp.id_claims is not None:
-        idp.id_claims["nonce"] = q["nonce"] if nonce_ok else "another-nonce"
+    _, q = begin(c, idp)
+    if not nonce_ok:
+        idp.nonce = "another-nonce"
     r = c.get("/api/auth/oidc/callback", params={"code": "abc", "state": q["state"]}, follow_redirects=False)
     return c, r, q
 
 
 def test_an_administrator_links_a_single_sign_on_login_and_it_is_tied_to_one_outside_account(authed, sso):
-    _, r, q = _sso_sign_in()
-    assert "sso_error" in r.headers["location"] and len(q["nonce"]) >= 20             # no account and none may be made
+    _, r, q = _sso_sign_in(sso)
+    assert "sso_error" in r.headers["location"] and len(q["nonce"]) >= 22             # no account and none may be made
     assert authed.post("/api/users", json={"username": "olga", "source": "oidc", "role": "viewer"}).status_code == 200   # the administrator links her
-    c, r, _ = _sso_sign_in()
+    c, r, _ = _sso_sign_in(sso)
     assert r.headers["location"] == "/" and c.get("/api/auth/me").json()["source"] == "oidc"
     assert c.get("/api/settings").status_code == 403
     with Session(engine) as s:
         assert s.exec(select(AppUser).where(AppUser.username == "olga")).first().external_id == "https://idp.example|s-1"
     sso.info = {"sub": "s-2", "preferred_username": "olga"}                              # another person renamed themselves "olga" at the provider
-    _, r, _ = _sso_sign_in()
+    _, r, _ = _sso_sign_in(sso)
     assert "sso_error" in r.headers["location"]
     assert _login(_fresh(), "olga", "").status_code == 401                               # no password here
 
 
 def test_the_id_token_must_carry_the_nonce_this_sign_in_sent(authed, sso):
     authed.post("/api/users", json={"username": "olga", "source": "oidc", "role": "member"})
-    sso.id_claims = {"iss": "https://idp.example", "aud": "modelhub", "sub": "s-1"}
     _, r, _ = _sso_sign_in(sso, nonce_ok=False)
     assert "sso_error" in r.headers["location"]
     _, r, _ = _sso_sign_in(sso)
     assert r.headers["location"] == "/"
-    sso.id_claims = {"iss": "https://other.example", "aud": "modelhub", "sub": "s-1"}
+    sso.id_claims = {"iss": "https://other.example"}
     assert "sso_error" in _sso_sign_in(sso)[1].headers["location"]
-    sso.id_claims = {"iss": "https://idp.example", "aud": "someone-else", "sub": "s-1"}
+    sso.id_claims = {"aud": "someone-else"}
     assert "sso_error" in _sso_sign_in(sso)[1].headers["location"]
-    sso.id_claims = {"iss": "https://idp.example", "aud": ["modelhub"], "sub": "s-9"}  # the ID token and user info disagree
+    sso.id_claims = {"aud": ["modelhub"], "sub": "s-9"}                                    # the ID token and user info disagree
     assert "sso_error" in _sso_sign_in(sso)[1].headers["location"]
 
 

@@ -1,4 +1,4 @@
-"""Who may use Model Hub, on the AoN Sign-In Spec 1.0.2 (vendored module: app/aon_signin).
+"""Who may use Model Hub, on the AoN Sign-In Spec 2.0.0 (vendored module: app/aon_signin).
 
 * **The administrator** is the first account. Its name is the setting `auth_username`, filled once from
   `AUTH_USERNAME` (default `aon0829`, S-ACCT-1); its password hash is the setting `auth_password_hash`.
@@ -15,6 +15,13 @@
   slicer key are separate (S-TOK-1) and skip it (S-CSRF-3).
 * **Client address**: forwarding headers count only from `TRUSTED_PROXIES` (S-NET-1..5). The old
   `TRUST_PROXY_HEADERS` switch is no longer read.
+* **Proxy-header sign-in** (S-PROXY-1, 2): off by default. With `AUTH_PROXY_HEADER` (for example `Remote-User` from
+  Authelia's forward auth) and `TRUSTED_PROXIES` both set, a request from a trusted proxy whose header names an existing
+  account is signed in as that account. It never makes an account. Its writes pass the cross-site check like cookie writes.
+* **`AUTH_PASSWORD`** from Model Hub 2.x (S-ACCT-5): while it is set, every start checks it against the administrator's
+  stored hash. If they match, the password is cleared (the first-login claim opens and a setup code is logged); if not,
+  the hash is kept. Either way the log says to remove the variable, and the claim refuses it as the new password.
+* Second step, single sign-on and LDAP: `app/signin.py`.
 """
 import hmac
 import logging
@@ -33,6 +40,7 @@ from sqlmodel import Session, select
 
 from app.aon_signin import (
     SESSION_MAX_AGE,
+    SSO_LIMIT_NAME,
     Limiter,
     Proxies,
     SetupBusyError,
@@ -59,7 +67,7 @@ DEFAULT_ADMIN = "aon0829"
 # Paths reachable with no session at all -- health checks, the login/setup API
 # itself, static assets needed to render the login page, and the browser
 # extension's own upload endpoint (which authenticates via API key instead).
-PUBLIC_PATHS = {"/api/health", "/api/auth/login", "/api/auth/setup", "/api/auth/status", "/manifest.webmanifest", "/sw.js", "/metrics"}
+PUBLIC_PATHS = {"/api/health", "/api/auth/login", "/api/auth/login/code", "/api/auth/setup", "/api/auth/status", "/manifest.webmanifest", "/sw.js", "/metrics"}
 PUBLIC_PREFIXES = ("/assets/", "/share/", "/dl/", "/status/", "/wall/", "/quote/", "/hooks/", "/api/auth/oidc/")
 
 # The extension API key is intentionally weaker than a full login session: it's
@@ -131,10 +139,11 @@ def check_write(request: Request) -> bool:
 
 
 def warn_retired_settings() -> None:
-    """Say so in the log when the template still sets variables this version no longer reads."""
-    if os.environ.get("AUTH_PASSWORD"):
-        log.warning("AUTH_PASSWORD is no longer read. An administrator password made from it earlier still works. "
-                    "Remove the variable from the container template: it keeps the password in plain text.")
+    """Say so in the log when the template still sets variables this version no longer reads (AUTH_PASSWORD: see
+    apply_env_password)."""
+    if os.environ.get("AUTH_PROXY_HEADER", "").strip() and not os.environ.get("TRUSTED_PROXIES", "").strip():
+        log.warning("AUTH_PROXY_HEADER is set but TRUSTED_PROXIES is empty, so proxy-header sign-in stays off (S-PROXY-1). "
+                    "Put the address of the proxy that sends the header in TRUSTED_PROXIES.")
     if os.environ.get("TRUST_PROXY_HEADERS", "").lower() in ("1", "true", "yes"):
         log.warning("TRUST_PROXY_HEADERS is no longer read. Put your reverse proxy's address in TRUSTED_PROXIES "
                     "(for example 172.17.0.1 for a proxy or Cloudflare tunnel on the Docker bridge). Until then the proxy's "
@@ -195,6 +204,29 @@ def is_configured(session: Session) -> bool:
     return not needs_claim(session)
 
 
+def apply_env_password(session: Session) -> None:
+    """S-ACCT-5. Model Hub 2.x made the administrator's first password from AUTH_PASSWORD, a plain-text variable in the
+    container template. While it is still set: if the stored hash matches it, clear the password (the first-login claim
+    opens and a setup code is logged) and end the administrator's sessions; if it does not match (the password was
+    changed), keep the hash. Never make a hash from it."""
+    value = os.environ.get("AUTH_PASSWORD") or ""
+    if not value:
+        return
+    stored = get_setting(session, "auth_password_hash") or ""
+    name = admin_name(session)
+    if stored and verify_password(value, stored):
+        with _claim_lock:
+            if get_setting(session, "auth_password_hash") == stored:
+                set_setting(session, "auth_password_hash", "")
+        ended = end_user_sessions(session, name) if name else 0
+        log.warning("AUTH_PASSWORD matches the password of the administrator %s, so that password is cleared (%d session(s) "
+                    "ended). Remove AUTH_PASSWORD from the container template, then set a new password with the setup code "
+                    "printed below. Until it is removed, the same value is refused as the new password.", name, ended)
+    else:
+        log.warning("AUTH_PASSWORD is set but no longer used: the administrator's password was changed, so it is kept. "
+                    "Remove AUTH_PASSWORD from the container template: it keeps a password in plain text.")
+
+
 def seed_admin(session: Session) -> None:
     """Name the first account once, from AUTH_USERNAME (default aon0829). A name already stored is never changed."""
     wanted = (os.environ.get("AUTH_USERNAME") or "").strip() or DEFAULT_ADMIN
@@ -243,6 +275,9 @@ def claim(session: Session, code: str, password: str, repeat: str) -> bool:
             raise ClaimError(why)
         if password != repeat:
             raise ClaimError("The two passwords are not the same")
+        if os.environ.get("AUTH_PASSWORD") and hmac.compare_digest(password.encode(), os.environ["AUTH_PASSWORD"].encode()):
+            raise ClaimError("That password is still in the AUTH_PASSWORD variable of the container. Remove the variable "
+                             "and choose another password")      # S-ACCT-5: the next start would clear it again
         new_hash = hash_password(password)
         with _claim_lock:
             if not needs_claim(session):
@@ -307,7 +342,6 @@ def authenticate(session: Session, username: str, password: str) -> Optional[str
 # Failed sign-in and setup tries: 10 in 15 minutes per client address and user name (S-RATE-1, S-RATE-2)
 LIMITER = Limiter(10, 15 * 60)
 LIMIT_WAIT_SECONDS = 15 * 60
-SSO_LIMIT_NAME = "(single sign-on)"
 
 
 def login_key(request: Request, username: str) -> str:
@@ -491,17 +525,42 @@ def session_user(session: Session, username: Optional[str]):
     return {"username": row.username, "role": row.role if row.role in ROLES else "viewer", **group_info(session, row)}
 
 
+PROXY_HEADER = os.environ.get("AUTH_PROXY_HEADER", "").strip()
+_proxy_seen: set = set()
+
+
+def _proxy_user(request: Request, session: Session):
+    """S-PROXY-1, 2: the account a trusted proxy names in AUTH_PROXY_HEADER (for example Remote-User from Authelia's
+    forward auth). Only from a peer in TRUSTED_PROXIES, only an existing account (the administrator only once claimed),
+    never a new one. The header from any other peer is ignored."""
+    if not PROXY_HEADER or not PROXIES.trusted(peer(request)):
+        return None
+    name = (request.headers.get(PROXY_HEADER) or "").strip()
+    if not name or len(name) > 120:
+        return None
+    user = session_user(session, name)
+    if user:
+        user["via"] = "proxy"
+        seen = (user["username"], client_ip(request))
+        if seen not in _proxy_seen and len(_proxy_seen) < 10000:       # S-LOG-1, once per account and address
+            _proxy_seen.add(seen)
+            log.info("Signed in %s by the %s header from %s", user["username"], PROXY_HEADER, seen[1])
+    return user
+
+
 def current_user(request: Request, session: Session):
     """Who is making this request: {"username", "role", "via"} with role admin / member / viewer / printer, or
-    "importer" for the browser extension's key. via is "session" for the browser cookie (its writes must pass the
-    cross-site check) and "key" for a header credential. None when not signed in."""
+    "importer" for the browser extension's key. via is "session" for the browser cookie and "proxy" for proxy-header
+    sign-in (the writes of both must pass the cross-site check: a browser sends either on its own) and "key" for a
+    header credential. None when not signed in."""
     found = _header_user(request, session)
     if found:
         return found
     user = session_user(session, session_username(session, request.cookies.get(SESSION_COOKIE)))
     if user:
         user["via"] = "session"
-    return user
+        return user
+    return _proxy_user(request, session)
 
 
 def request_is_authenticated(request: Request, session: Session) -> bool:
