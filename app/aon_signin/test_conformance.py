@@ -33,7 +33,10 @@ def _ids(section: str) -> list[str]:
 
 
 def test_cases_present():
-    for section in ("hash_verify", "password_policy", "setup_code_normalize", "client", "origin", "write", "setup"):
+    for section in ("hash_verify", "password_policy", "setup_code_normalize", "client", "origin", "write", "setup",
+                    # 2.0 (test_conformance2.py)
+                    "totp_rfc6238", "totp_verify", "totp_uri", "backup_code", "second_step", "pkce", "oidc_flow",
+                    "id_token", "oidc_endpoint", "oidc_discovery", "subject_key", "hash_verify_bounded", "machine"):
         assert CASES.get(section), section
 
 
@@ -98,8 +101,10 @@ def test_write(c):
     if c.get("peer_trusted"):
         remote, p = "172.18.0.2:5555", Proxies.parse("172.18.0.2")[0]
     headers = {name: c[key] for key, name in _WRITE_HEADERS.items() if c.get(key)}
+    headers.update(c.get("extra") or {})
     for h in (headers, {k.lower(): v for k, v in headers.items()}, list(headers.items())):
-        assert p.check_write(c["method"], c["host"], remote, h, c.get("allowed") or []) == c["ok"], h
+        got = p.check_write(c["method"], c["host"], remote, h, c.get("allowed") or [], c.get("extra_headers") or [])
+        assert got == c["ok"], h
 
 
 class _FnFailed(Exception):
