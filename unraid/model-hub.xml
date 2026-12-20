@@ -41,6 +41,11 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-20</Date>
   <Changes>
+### 3.1.1
+Adding a person in People whose name is already taken now always says so
+("There is already a login called ...") instead of failing with a server
+error when Add was clicked twice. The Add button waits for its answer.
+
 ### 3.1.0
 Sign-in moves to the AoN Sign-In Spec 2.0.0. Existing accounts, passwords
 and two-step codes keep working. Single sign-on (OIDC) now uses PKCE, checks
