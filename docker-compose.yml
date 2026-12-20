@@ -22,10 +22,11 @@ services:
       - OLLAMA_HOST=http://ollama:11434
       - OLLAMA_VISION_MODEL=llava
       - OLLAMA_EMBED_MODEL=nomic-embed-text
-      # Optional: set both to skip the in-app first-run "create admin account"
-      # screen. Leave blank to use that screen instead.
-      - AUTH_USERNAME=
-      - AUTH_PASSWORD=
+      # The administrator account's name (no password ships with the app: the
+      # first login needs the setup code printed in `docker logs model-hub`).
+      - AUTH_USERNAME=aon0829
+      # Your reverse proxy's address, if any (IPs or CIDRs, comma separated).
+      - TRUSTED_PROXIES=
       # Optional: path *inside the container* to a headless slicer CLI binary
       # for exact print-time/filament estimates. Leave unset to use the
       # built-in volumetric estimate instead.

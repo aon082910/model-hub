@@ -41,6 +41,19 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-03</Date>
   <Changes>
+### 3.0.0
+Sign-in moves to the AoN Sign-In Spec 1.0.1. No password ships with the app:
+the administrator (Admin Username, default aon0829) sets the first password
+with a one-time setup code from this container's log, from the home network.
+Passwords are stored as argon2id; existing ones keep working and are
+re-hashed at the next sign-in. Everyone signs in once again after the
+upgrade. Admin Password (AUTH_PASSWORD) and Trust Proxy Headers are no longer
+read: remove them and put your proxy's address in Trusted Proxies. Forgot the
+password: docker exec ModelHub model-hub reset-password. Back up /config
+before upgrading: older versions cannot read the new password hashes.
+Single sign-on logins can be added by the administrator and are tied to one
+provider account at their first sign-in.
+
 ### 2.32.0
 One model, one card: files that belong to one model (a figure and its
 diorama, the 3MF and the STLs) can be grouped so the library shows them as a
@@ -545,10 +558,9 @@ Community Applications first) if you want local AI instead of an API key.</Requi
 
   <Config Name="Ollama Embed Model" Target="OLLAMA_EMBED_MODEL" Default="nomic-embed-text" Mode="" Description="Ollama embedding model used for semantic search." Type="Variable" Display="advanced" Required="false" Mask="false">nomic-embed-text</Config>
 
-  <Config Name="Admin Username" Target="AUTH_USERNAME" Default="" Mode="" Description="Creates the admin login automatically on first start. Leave blank to set it up from the WebUI's first-run screen instead." Type="Variable" Display="always" Required="false" Mask="false"></Config>
-
-  <Config Name="Admin Password" Target="AUTH_PASSWORD" Default="" Mode="" Description="Paired with Admin Username above. Leave both blank to use the in-app setup screen instead (recommended -- avoids the password sitting in plain text in the container's env)." Type="Variable" Display="always" Required="false" Mask="true"></Config>
-  <Config Name="Trust Proxy Headers" Target="TRUST_PROXY_HEADERS" Default="" Mode="" Description="Set to true only when Model Hub sits behind a reverse proxy. The login limit and the sign-in log then use the address the proxy reports instead of the proxy&apos;s own." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Admin Username" Target="AUTH_USERNAME" Default="aon0829" Mode="" Description="Name of the administrator account, used once on the first start (an existing administrator keeps its name). It has no password: the first time, copy the setup code from this container's log (Docker, ModelHub, Logs) and set the password from your home network. Forgot it? Run: docker exec ModelHub model-hub reset-password" Type="Variable" Display="always" Required="false" Mask="false">aon0829</Config>
+  <Config Name="Trusted Proxies" Target="TRUSTED_PROXIES" Default="" Mode="" Description="Address(es) of your reverse proxy or Cloudflare tunnel, comma separated (IPs or CIDRs, for example 172.17.0.1 for one on the Docker bridge). Only these may report the visitor's address and https. Leave empty with no proxy. TRUST_PROXY_HEADERS is no longer read." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Allowed Origins" Target="CORS_ORIGINS" Default="" Mode="" Description="Other web addresses (full origins, comma separated, such as https://phone.example) whose pages may change things with your sign-in. Leave empty." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
 
   <Config Name="Slicer CLI Path (advanced)" Target="SLICER_CLI_PATH" Default="" Mode="" Description="Optional: absolute path *inside the container* to a headless slicer CLI binary (e.g. an extracted PrusaSlicer/OrcaSlicer AppImage) for exact print time/filament estimates instead of the built-in volumetric approximation. Bind-mount the binary in via 'Add another Path' first, then point this at it." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
 </Container>

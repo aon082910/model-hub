@@ -23,13 +23,27 @@ Image: [allornothing/model-hub](https://hub.docker.com/r/allornothing/model-hub)
 | `/data` | `/mnt/user/models/model-hub-library` | Your model files |
 | `/config` | `/mnt/user/appdata/model-hub` | Database and settings |
 | `PUID` / `PGID` | `99` / `100` | Owner of files it creates |
+| `AUTH_USERNAME` | `aon0829` | Name of the administrator account (first start only) |
+| `TRUSTED_PROXIES` | empty | Your reverse proxy or Cloudflare tunnel, for example `172.17.0.1` |
+| `CORS_ORIGINS` | empty | Other origins allowed to make changes with your sign-in (rarely needed) |
 
 ## First run
 
-1. Open the UI and create your admin account (or set `AUTH_USERNAME` and `AUTH_PASSWORD` in the template).
-2. Click **Rescan Library**.
-3. Optional: if each model sits in its own folder (a figure, its base and the STLs next to the 3MF), open **Filters** and click **Group files by folder**. Each folder then shows as one card. To combine files by hand, click **Select**, pick them and choose **Combine into one model**.
-4. Optional: in **Settings**, pick an AI mode. For local AI, install Ollama from Community Applications and run `ollama pull llava` and `ollama pull nomic-embed-text`, then set `OLLAMA_HOST` to it.
+1. Open the container's log (Unraid: Docker → ModelHub → Logs, or `docker logs ModelHub`) and copy the setup code (`XXXX-XXXX-XXXX-XXXX`).
+2. Open the UI from your home network (its LAN address, not through a tunnel or proxy). Enter the code and choose the administrator's password (12 characters or more). You are signed in.
+3. Click **Rescan Library**.
+4. Optional: if each model sits in its own folder (a figure, its base and the STLs next to the 3MF), open **Filters** and click **Group files by folder**. Each folder then shows as one card. To combine files by hand, click **Select**, pick them and choose **Combine into one model**.
+5. Optional: in **Settings**, pick an AI mode. For local AI, install Ollama from Community Applications and run `ollama pull llava` and `ollama pull nomic-embed-text`, then set `OLLAMA_HOST` to it.
+
+## Sign-in
+
+Model Hub follows the AoN Sign-In Spec 1.0.1. No password ships with the app. Passwords are stored as argon2id, sessions as hashes. Ten wrong tries in 15 minutes block that address and user name for the rest of the 15 minutes.
+
+- **Forgot the administrator password:** run `docker exec ModelHub model-hub reset-password`. It clears the password, signs the administrator out everywhere and removes its two-step sign-in. The log then shows a new setup code; set a new password as on the first run.
+- **Behind a reverse proxy or Cloudflare tunnel:** set `TRUSTED_PROXIES` to the proxy's address. Without it, the proxy's own address is used for the login limit, the session cookie is not marked secure, and the first password cannot be set through the proxy. The proxy must pass the public host name through unchanged (cloudflared does unless you set an HTTP host header override).
+- **Other logins:** add them in Settings → People: a password here, or single sign-on or the directory (LDAP). Single sign-on and LDAP logins are never the administrator. A single sign-on login is tied to one account at the provider at its first sign-in.
+- **Two-step sign-in:** any login can add an authenticator app in Settings; eight single-use backup codes are shown once and only their hashes are kept.
+- **Upgrading from 1.x:** existing passwords keep working and are re-hashed at the next sign-in. Everyone signs in once again after the upgrade. `AUTH_PASSWORD` and `TRUST_PROXY_HEADERS` are no longer read; remove them from the template. Back up `/config` first: after the re-hash an older Model Hub cannot read the new password hashes.
 
 ## Help
 
