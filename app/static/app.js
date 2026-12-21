@@ -538,7 +538,7 @@ $('#scan-btn').addEventListener('click', async () => {
   $('#scan-btn').textContent = 'Scanning...';
   const res = await fetch('/api/library/scan', { method: 'POST' });
   const result = await res.json();
-  $('#scan-btn').textContent = 'Rescan Library';
+  $('#scan-btn').textContent = 'Rescan library';
   alert(`Scan complete: ${result.found} found, ${result.added} added, ${result.updated} updated, ${result.duplicates} duplicates.`);
   loadModels();
 });
@@ -5796,14 +5796,14 @@ $('#group-add').addEventListener('click', async () => {
 $('#scheduled-starts').addEventListener('change', () => saveSetting({ scheduled_starts: $('#scheduled-starts').checked ? 'true' : '' }));
 
 function applyAppearance() {
-  let theme = 'dark', accent = '';
-  try { theme = localStorage.getItem('modelhub_theme') || 'dark'; accent = localStorage.getItem('modelhub_accent') || ''; } catch (e) { /* the default look */ }
+  let theme = 'light', accent = '';
+  try { theme = localStorage.getItem('modelhub_theme') || 'light'; accent = localStorage.getItem('modelhub_accent') || ''; } catch (e) { /* the default look */ }
   const resolved = theme === 'auto' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : theme;
   document.documentElement.dataset.theme = resolved;
   if (accent) document.documentElement.dataset.accent = accent; else delete document.documentElement.dataset.accent;
 }
 function loadAppearance() {
-  try { $('#theme-select').value = localStorage.getItem('modelhub_theme') || 'dark'; $('#accent-select').value = localStorage.getItem('modelhub_accent') || ''; } catch (e) { /* the defaults */ }
+  try { $('#theme-select').value = localStorage.getItem('modelhub_theme') || 'light'; $('#accent-select').value = localStorage.getItem('modelhub_accent') || ''; } catch (e) { /* the defaults */ }
 }
 for (const [id, key] of [['#theme-select', 'modelhub_theme'], ['#accent-select', 'modelhub_accent']]) {
   $(id).addEventListener('change', () => { try { localStorage.setItem(key, $(id).value); } catch (e) { /* not kept */ } applyAppearance(); });

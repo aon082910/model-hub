@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <title>Model Hub</title>
-<script>try { var t = localStorage.getItem('modelhub_theme') || 'dark', a = localStorage.getItem('modelhub_accent') || ''; if (t === 'auto') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; document.documentElement.dataset.theme = t; if (a) document.documentElement.dataset.accent = a; } catch (e) { /* the default look */ }</script>
+<script>try { var t = localStorage.getItem('modelhub_theme') || 'light', a = localStorage.getItem('modelhub_accent') || ''; if (t === 'auto') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; document.documentElement.dataset.theme = t; if (a) document.documentElement.dataset.accent = a; } catch (e) { /* the default look */ }</script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#14161a">
+<meta name="theme-color" content="#ffffff">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/assets/icons/icon-192.png" type="image/png">
 <link rel="apple-touch-icon" href="/assets/icons/icon-192.png">
@@ -19,6 +19,14 @@
 </head>
 <body>
 <div id="app">
+  <div class="topstrip">
+    <div id="whoami" class="whoami hidden">
+      <a id="update-badge" class="update-badge hidden" href="#/settings" title="A newer release is out">Update</a>
+      <span id="whoami-name"></span>
+      <button id="whoami-password" class="hidden">Password</button>
+      <button id="whoami-logout">Sign out</button>
+    </div>
+  </div>
   <header>
     <h1>Model Hub <span class="badge">self-hosted</span></h1>
     <nav id="tabs">
@@ -34,16 +42,10 @@
       <button data-tab="filament">Filament</button>
       <button data-tab="stats">Stats</button>
       <button data-tab="orders">Orders</button>
-      <button data-tab="queue">Print Queue</button>
+      <button data-tab="queue">Print queue</button>
       <button data-tab="calendar">Calendar</button>
       <button data-tab="settings">Settings</button>
     </nav>
-    <div id="whoami" class="whoami hidden">
-      <a id="update-badge" class="update-badge hidden" href="#/settings" title="A newer release is out">Update</a>
-      <span id="whoami-name"></span>
-      <button id="whoami-password" class="hidden">Password</button>
-      <button id="whoami-logout">Sign out</button>
-    </div>
   </header>
 
   <div id="notice-bar" class="notice-bar hidden" role="status"></div>
@@ -52,8 +54,8 @@
     <div class="toolbar">
       <input id="search-box" placeholder="Search filename / description...">
       <button id="semantic-btn" title="AI semantic search">✨ Semantic</button>
-      <button id="scan-btn">Rescan Library</button>
-      <button id="tag-all-btn">Tag All (AI)</button>
+      <button id="scan-btn">Rescan library</button>
+      <button id="tag-all-btn">Tag all (AI)</button>
       <label><input type="checkbox" id="dup-only"> Duplicates only</label>
       <select id="printed-filter" aria-label="Filter by printed">
         <option value="">All models</option><option value="true">Printed</option><option value="false">Never printed</option>
@@ -552,7 +554,7 @@
     <div id="slots-panel" class="panel hidden"></div>
     <div id="maintenance-panel" class="panel"></div>
     <div id="slicer-inbox-box" class="panel hidden"></div>
-    <h2>Print Queue</h2>
+    <h2>Print queue</h2>
     <div id="queue-summary" class="muted"></div>
     <div class="row"><button id="queue-view-list" class="active">List</button><button id="queue-view-timeline">Timeline</button></div>
     <div id="queue-timeline" class="panel hidden"></div>
@@ -974,8 +976,8 @@
     <h2>Appearance</h2>
     <div class="settings-form" id="theme-box">
       <p class="muted">For this browser only. Press <kbd>?</kbd> anywhere for the keyboard shortcuts.</p>
-      <div class="row"><label>Theme <select id="theme-select"><option value="dark">dark</option><option value="light">light</option><option value="auto">follow my device</option></select></label>
-        <label>Accent <select id="accent-select"><option value="">blue</option><option value="green">green</option><option value="orange">orange</option><option value="purple">purple</option><option value="pink">pink</option></select></label></div>
+      <div class="row"><label>Theme <select id="theme-select"><option value="light">light</option><option value="dark">dark</option><option value="auto">follow my device</option></select></label>
+        <label>Accent <select id="accent-select"><option value="">orange</option><option value="blue">blue</option><option value="green">green</option><option value="purple">purple</option><option value="pink">pink</option></select></label></div>
     </div>
 
     <h2>Account</h2>
