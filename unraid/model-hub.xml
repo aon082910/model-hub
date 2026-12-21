@@ -39,8 +39,13 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Date>2026-12-20</Date>
+  <Date>2026-12-21</Date>
   <Changes>
+### 3.2.0
+Sign-in moves to AoN Sign-In 2.1.0. Existing accounts, passwords, two-step codes and single sign-on logins keep working.
+Authenticator secrets are now stored encrypted, with the key in signin.key in /config (a plain /config backup covers it). Changing your password now asks for a code while the second step is on, and a correct password counts toward the sign-in limit until the code is right.
+If you reach the app through the Cloudflare tunnel or a reverse proxy, set Trusted proxies: since AoN Sign-In 2.1, 50 failed sign-ins in 15 minutes from one address block that address for every user, so with it empty 50 wrong tries by anyone lock everyone out for up to 15 minutes. Back up /config including signin.key.
+
 ### 3.1.1
 Adding a person in People whose name is already taken now always says so
 ("There is already a login called ...") instead of failing with a server
@@ -582,7 +587,7 @@ Community Applications first) if you want local AI instead of an API key.</Requi
   <Config Name="Ollama Embed Model" Target="OLLAMA_EMBED_MODEL" Default="nomic-embed-text" Mode="" Description="Ollama embedding model used for semantic search." Type="Variable" Display="advanced" Required="false" Mask="false">nomic-embed-text</Config>
 
   <Config Name="Admin Username" Target="AUTH_USERNAME" Default="aon0829" Mode="" Description="Name of the administrator account, used once on the first start (an existing administrator keeps its name). It has no password: the first time, copy the setup code from this container's log (Docker, ModelHub, Logs) and set the password from your home network. Forgot it? Run: docker exec ModelHub model-hub reset-password" Type="Variable" Display="always" Required="false" Mask="false">aon0829</Config>
-  <Config Name="Trusted Proxies" Target="TRUSTED_PROXIES" Default="" Mode="" Description="Address(es) of your reverse proxy or Cloudflare tunnel, comma separated (IPs or CIDRs, for example 172.17.0.1 for one on the Docker bridge). Only these may report the visitor's address and https. Leave empty with no proxy. TRUST_PROXY_HEADERS is no longer read." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Trusted Proxies" Target="TRUSTED_PROXIES" Default="" Mode="" Description="Address(es) of your reverse proxy or Cloudflare tunnel, comma separated (IPs or CIDRs, for example 172.17.0.1 for one on the Docker bridge). Only these may report the visitor's address and https. Set it behind a tunnel or proxy: since AoN Sign-In 2.1, 50 failed sign-ins in 15 minutes from one address block that address for every user, and with it empty every visitor has the proxy address. Leave empty with no proxy. TRUST_PROXY_HEADERS is no longer read." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Proxy Sign-in Header" Target="AUTH_PROXY_HEADER" Default="" Mode="" Description="Optional: sign in by a header your proxy adds after checking the visitor, for example Remote-User from Authelia forward auth. Works only with Trusted Proxies set, and only for logins that already exist. Leave empty." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Allowed Origins" Target="CORS_ORIGINS" Default="" Mode="" Description="Other web addresses (full origins, comma separated, such as https://phone.example) whose pages may change things with your sign-in. Leave empty." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
 

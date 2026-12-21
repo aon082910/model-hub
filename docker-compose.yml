@@ -25,7 +25,8 @@ services:
       # The administrator account's name (no password ships with the app: the
       # first login needs the setup code printed in `docker logs model-hub`).
       - AUTH_USERNAME=aon0829
-      # Your reverse proxy's address, if any (IPs or CIDRs, comma separated).
+      # Your reverse proxy's or Cloudflare tunnel's address (IPs or CIDRs, comma separated). Set it behind one:
+      # with it empty every visitor shares the proxy's address, and 50 wrong sign-ins by anyone block everyone for 15 minutes.
       - TRUSTED_PROXIES=
       # Optional: sign in by a header from that proxy, such as Remote-User from
       # Authelia's forward auth (only logins that exist; needs TRUSTED_PROXIES).

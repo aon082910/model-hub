@@ -3,6 +3,10 @@
 Rule IDs such as S-PASS-1 point at the spec. Same behaviour as the Go module (go/signin) and the
 same shared cases (conformance/cases.json). Use relative imports only: apps vendor this folder
 under any package name.
+
+Optional parts (2.1) are not imported here, so an app that does not use them loads nothing new: seal.py (secrets
+at rest, needs `cryptography`), sso.py (the HTTP side of single sign-on, standard library only) and
+one_account.py (the whole flow for an app with one account).
 """
 
 from .limit import Limiter, limit_key
@@ -46,11 +50,13 @@ from .oidc import (
     check_discovery,
     check_endpoint,
     check_id_token,
+    id_token_from,
     pkce_challenge,
+    sso_needs_second_step,
     subject_key,
 )
 
-SPEC_VERSION = "2.0.0"
+SPEC_VERSION = "2.1.0"
 
 __all__ = [
     "ARGON_MEMORY", "ARGON_THREADS", "ARGON_TIME", "CROCKFORD", "FORWARDING_HEADERS", "Limiter",
@@ -64,4 +70,6 @@ __all__ = [
     "StepBusyError", "StepEndedError", "TOTP_DIGITS", "TOTP_PERIOD", "check_discovery", "check_endpoint",
     "check_id_token", "hash_backup_code", "is_machine", "new_backup_codes", "new_totp_secret", "pkce_challenge",
     "subject_key", "totp_code", "totp_step", "totp_uri", "totp_verify", "use_backup_code",
+    # 2.0.1
+    "id_token_from", "sso_needs_second_step",
 ]

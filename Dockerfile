@@ -17,7 +17,7 @@ COPY browser-extension ./browser-extension
 COPY entrypoint.sh /entrypoint.sh
 COPY model-hub.sh /usr/local/bin/model-hub
 RUN chmod +x /entrypoint.sh /usr/local/bin/model-hub \
-    && python -c "import app.aon_signin as s; print('aon_signin', s.SPEC_VERSION)"
+    && python -c "import app.aon_signin as s, app.aon_signin.seal, cryptography; print('aon_signin', s.SPEC_VERSION)"
 
 ARG VERSION=dev
 ENV MODELHUB_VERSION=$VERSION

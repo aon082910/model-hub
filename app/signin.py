@@ -1,4 +1,4 @@
-"""Signing in beyond a password, on the AoN Sign-In Spec 2.0 (vendored module: app/aon_signin): a second step
+"""Signing in beyond a password, on the AoN Sign-In Spec 2.1 (vendored module: app/aon_signin): a second step
 (authenticator-app codes), single sign-on (OpenID Connect) and a directory (LDAP), plus a record of sign-in events.
 
 * **Second step (TOTP, S-2FA-1 to S-2FA-7).** A password account (the administrator, local and LDAP logins) can add an
@@ -7,6 +7,9 @@
   single-use backup codes of 80 bits are shown once; only their SHA-256 is kept. Backup codes from Model Hub 3.0 and
   older (8 hex characters) keep working until used or replaced by a new set. Turning it off needs the password (the
   directory password for LDAP) and a current code or a backup code. Single sign-on skips it: the provider does its own.
+  The authenticator secret is stored sealed (AES-256-GCM, S-2FA-2, S-2FA-9): the key is the file `signin.key` in the
+  config folder, made when the server starts, and it must be backed up with the database. A secret that does not open
+  (the key file is missing) means no working authenticator: codes fail, backup codes still work.
 * **Single sign-on (S-OIDC-1 to S-OIDC-10).** The authorization-code flow with PKCE (S256), a state and a nonce, and a
   cookie that ties the sign-in to the browser that started it. The token answer must carry an ID token, whose issuer,
   audience, times, nonce and subject are checked (no signature check: it comes straight from the provider's https token
@@ -24,6 +27,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -44,12 +48,15 @@ from app.aon_signin import (
     OIDCStart,
     SecondStep,
     check_discovery,
+    id_token_from,
     new_backup_codes as _new_backup_set,
     new_totp_secret,
     totp_uri,
     totp_verify,
     use_backup_code,
 )
+from app.aon_signin.seal import Sealer, key_path
+from app.config import CONFIG_PATH
 from app.models import AppUser, UserSecurity
 from app.settings_store import get_setting, set_setting
 
@@ -81,6 +88,70 @@ def _s(session: Session, key: str) -> str:
 
 # ---------------------------------------------------------------- second step (S-2FA-*)
 SECOND_STEPS = SecondStep()                  # pending second steps: in memory, 5 minutes, 5 wrong codes (S-2FA-5)
+_BASE32_SECRET = re.compile(r"[A-Za-z2-7 =]{16,64}")   # a secret stored before 3.2, in the clear; a sealed one is 80 characters of base64
+_sealer: Optional[Sealer] = None
+_sealer_lock = threading.Lock()
+
+
+def sealer() -> Sealer:
+    """The key for the authenticator secrets: `signin.key` in the config folder (a setting, SIGNIN_KEY_FILE, may name another path).
+    Made by `ensure_key()` when the server starts, never by a command such as reset-password (S-2FA-9)."""
+    global _sealer
+    with _sealer_lock:
+        if _sealer is None:
+            _sealer = Sealer(key_path(os.environ.get("SIGNIN_KEY_FILE"), CONFIG_PATH))
+        return _sealer
+
+
+def reset_sealer() -> None:
+    """Forget the key read so far (tests)."""
+    global _sealer
+    with _sealer_lock:
+        _sealer = None
+
+
+def _aad(row: UserSecurity) -> str:
+    return f"user:{row.id}"                  # the row's id never changes; a sealed secret copied to another row does not open
+
+
+def secret_of(row: Optional[UserSecurity]) -> Optional[str]:
+    """The authenticator secret of this row, or None when there is none or it does not open (no key file, another key, another
+    row). A secret from before 3.2 is still readable as it is until `seal_plain_secrets` seals it."""
+    stored = row.totp_secret if row else None
+    if not stored:
+        return None
+    opened = sealer().open(stored, _aad(row))
+    if opened is not None:
+        return opened
+    return stored if _BASE32_SECRET.fullmatch(stored) else None
+
+
+def ensure_key(session: Session) -> None:
+    """Server start: make the key file if it is missing, say so in the log, then seal the secrets stored in the clear."""
+    s = sealer()
+    made = s.ensure()
+    if made and any(r.totp_secret and not _BASE32_SECRET.fullmatch(r.totp_secret) for r in session.exec(select(UserSecurity)).all()):
+        log.warning("Made a new key file %s although authenticator secrets are already sealed: the old key file is missing, so "
+                    "those secrets cannot be opened. Sign in with a backup code and set the second step up again, or ask the "
+                    "administrator to switch it off.", s.path)
+    elif made:
+        log.info("Made the key file %s for the authenticator secrets. Back it up with the database.", s.path)
+    seal_plain_secrets(session)
+
+
+def seal_plain_secrets(session: Session) -> int:
+    """Seal every secret still stored in the clear (S-2FA-2). One conditional UPDATE per row, so two workers cannot both write.
+    Returns how many were sealed."""
+    done = 0
+    for row in session.exec(select(UserSecurity)).all():
+        plain = row.totp_secret
+        if plain and _BASE32_SECRET.fullmatch(plain) and sealer().open(plain, _aad(row)) is None:
+            if _swap(session, "UPDATE usersecurity SET totp_secret = :new WHERE id = :id AND totp_secret = :old",
+                     {"new": sealer().seal(plain, _aad(row)), "id": row.id, "old": plain}):
+                done += 1
+    if done:
+        log.info("Sealed %d authenticator secret(s) with the key file", done)
+    return done
 
 
 def security_row(session: Session, username: str) -> Optional[UserSecurity]:
@@ -115,23 +186,28 @@ def begin_enrolment(session: Session, username: str) -> dict:
     row = security_row(session, username) or UserSecurity(username=username)
     if row.totp_enabled:
         raise SignInError("Two-step sign-in is already on; turn it off first to set it up again")
-    row.totp_secret = new_totp_secret()
+    if row.id is None:
+        session.add(row)
+        session.flush()                      # the row's id is part of what the secret is sealed with
+    secret = new_totp_secret()
+    row.totp_secret = sealer().seal(secret, _aad(row))
     row.totp_enabled = False
     row.last_counter = 0
     row.backup_json = None
     row.backup_v2 = True
     session.add(row)
     session.commit()
-    return {"secret": row.totp_secret, "uri": totp_uri(ISSUER, username, row.totp_secret)}
+    return {"secret": secret, "uri": totp_uri(ISSUER, username, secret)}
 
 
 def confirm_enrolment(session: Session, username: str, code: str) -> list:
     """Switch it on once a code from the app proves the secret was copied right; that code's step becomes the last one
     used (S-2FA-2). Returns the backup codes, shown once (S-2FA-4)."""
     row = security_row(session, username)
-    if not row or not row.totp_secret or row.totp_enabled:
+    secret = secret_of(row)
+    if not row or not secret or row.totp_enabled:
         raise SignInError("Start the setup first")
-    step = totp_verify(row.totp_secret, str(code or ""), 0)
+    step = totp_verify(secret, str(code or ""), 0)
     if step is None:
         raise SignInError("That code is not right. Check the time on your phone and try the next code")
     codes, hashes = _new_backup_set()
@@ -172,7 +248,8 @@ def check_code(session: Session, username: str, code: str) -> Optional[str]:
     if not row or not row.totp_enabled or not row.totp_secret or not isinstance(code, str):
         return None
     last = row.last_counter or 0
-    step = totp_verify(row.totp_secret, code, last)
+    secret = secret_of(row)                           # None when it does not open: codes fail, backup codes still work (S-2FA-9)
+    step = totp_verify(secret, code, last) if secret else None
     if step is not None:
         ok = _swap(session, "UPDATE usersecurity SET last_counter = :step WHERE id = :id AND COALESCE(last_counter, 0) < :step",
                    {"step": step, "id": row.id})
@@ -452,9 +529,7 @@ def finish(session: Session, query: Mapping[str, Any], binding: str) -> AppUser:
         raise SignInError(f"The provider could not be reached ({e.__class__.__name__})")
     if not isinstance(answer, dict) or not (answer.get("access_token") or answer.get("id_token")):
         raise SignInError("The provider refused the sign-in")
-    id_token = answer.get("id_token")
-    if not isinstance(id_token, str) or not id_token:
-        raise OIDCError("id_token")                   # an ID token is required, so the nonce is always checked (S-OIDC-5)
+    id_token = id_token_from(answer)                  # an ID token is required, so the nonce is always checked (S-OIDC-5)
     claims = oidc.check_id_token(id_token, cb)
     info = dict(claims.claims)
     access = answer.get("access_token")

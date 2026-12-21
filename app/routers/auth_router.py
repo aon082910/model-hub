@@ -1,4 +1,4 @@
-"""Sign-in, first login, sign-out, the second step and single sign-on (AoN Sign-In Spec 2.0; see app/auth.py and app/signin.py)."""
+"""Sign-in, first login, sign-out, the second step and single sign-on (AoN Sign-In Spec 2.1; see app/auth.py and app/signin.py)."""
 import logging
 from urllib.parse import quote
 
@@ -109,7 +109,10 @@ def login(payload: dict, request: Request, response: Response, session: Session 
         raise HTTPException(401, "Invalid username or password")
     if signin.totp_enabled(session, username):
         # S-2FA-5: a right password makes no session yet. The sign-in waits (5 minutes) for a code, sent to /login/code;
-        # an older client may send it with the password in this request.
+        # an older client may send it with the password in this request. The right password counts as one try, and only a
+        # right code clears the counter: clearing it here would give anyone who knows the password 5 code guesses per
+        # pending step and as many pending steps as they like.
+        LIMITER.fail(key)
         try:
             token = signin.SECOND_STEPS.begin(username)
         except PendingFullError:
@@ -337,15 +340,39 @@ def two_step_new_backup_codes(payload: dict, request: Request, session: Session 
     return {"backup_codes": codes}
 
 
+def _need_code(request: Request, session: Session, name: str, payload: dict):
+    """S-2FA-8: a path that takes the password also takes a current code or a backup code while the second step is on, so a
+    session cookie and the password are not enough to change the password. A missing or wrong code counts as a failed try
+    (S-RATE-1). Returns the 401 answer to send (it says `code_required`, so the page asks for the code), or None."""
+    if not signin.totp_enabled(session, name):
+        return None
+    key = login_key(request, name)
+    if LIMITER.blocked(key):
+        raise _too_many()
+    code = payload.get("code")
+    kind = signin.check_code(session, name, code) if isinstance(code, str) and code.strip() else None
+    if kind:
+        if kind != "code":
+            signin.audit(session, name, f"Used a {kind} to change the password")
+        return None
+    LIMITER.fail(key)
+    signin.audit(session, name, f"Missing or wrong code to change the password from {_client_ip(request)}")
+    return JSONResponse(status_code=401, content={"detail": "Enter a current code from your authenticator app, or a backup code", "code_required": True})
+
+
 @router.post("/me/password")
 def change_own_password(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
-    """A member's or viewer's own password (the administrator uses /change-password)."""
+    """A member's or viewer's own password (the administrator uses /change-password). With the second step on it also needs
+    a current code or a backup code (`code`)."""
     user = getattr(request.state, "user", None) or {}
     if user.get("role") not in ("member", "viewer", "printer"):
         raise HTTPException(400, "The administrator changes their password with the Account section")
     row = session.exec(select(AppUser).where(AppUser.username == user["username"])).first()
     if not row or not verify_password(payload.get("current_password") or "", row.password_hash):
         raise HTTPException(401, "Current password is incorrect")
+    needed = _need_code(request, session, row.username, payload)
+    if needed is not None:
+        return needed
     new_password = payload.get("new_password") or ""
     why = password_problem(new_password)
     if why:
@@ -381,18 +408,21 @@ def logout_all(request: Request, response: Response, session: Session = Depends(
 
 @router.post("/change-password")
 def change_password(payload: dict, request: Request, response: Response, session: Session = Depends(get_session)):
-    """The administrator's own password."""
+    """The administrator's own password. With the second step on it also needs a current code or a backup code (`code`)."""
     if (getattr(request.state, "user", None) or {}).get("role") != "admin":
         raise HTTPException(403, "Only the administrator can do that.")
     stored_hash = get_setting(session, "auth_password_hash")
     if not stored_hash or not verify_password(payload.get("current_password") or "", stored_hash):
         raise HTTPException(401, "Current password is incorrect")
+    name = admin_name(session)
+    needed = _need_code(request, session, name, payload)       # S-2FA-8
+    if needed is not None:
+        return needed
     new_password = payload.get("new_password") or ""
     why = password_problem(new_password)
     if why:
         raise HTTPException(400, why)
     set_setting(session, "auth_password_hash", hash_password(new_password))
-    name = admin_name(session)
     end_user_sessions(session, name, keep_token=request.cookies.get(SESSION_COOKIE))   # other sessions end; this one carries on (S-SESS-4)
     signin.audit(session, name, "Password changed")
     return {"status": "ok"}

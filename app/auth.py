@@ -1,4 +1,4 @@
-"""Who may use Model Hub, on the AoN Sign-In Spec 2.0.0 (vendored module: app/aon_signin).
+"""Who may use Model Hub, on the AoN Sign-In Spec 2.1.0 (vendored module: app/aon_signin).
 
 * **The administrator** is the first account. Its name is the setting `auth_username`, filled once from
   `AUTH_USERNAME` (default `aon0829`, S-ACCT-1); its password hash is the setting `auth_password_hash`.
@@ -352,6 +352,7 @@ def reset_login_limits() -> None:
     """Forget every failed try (tests)."""
     with LIMITER._lock:
         LIMITER._hits.clear()
+        LIMITER._clients.clear()             # the per-address count of the cap (S-RATE-4)
 
 
 # ---------------------------------------------------------------- sessions (S-SESS-*)
