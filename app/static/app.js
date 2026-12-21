@@ -5828,7 +5828,7 @@ function applyAppearance() {
   if (accent) document.documentElement.dataset.accent = accent; else delete document.documentElement.dataset.accent;
 }
 function loadAppearance() {
-  try { $('#theme-select').value = localStorage.getItem('modelhub_theme') || 'light'; $('#accent-select').value = localStorage.getItem('modelhub_accent') || ''; } catch (e) { /* the defaults */ }
+  try { $('#theme-select').value = localStorage.getItem('modelhub_theme') || 'light'; $('#accent-select').value = (localStorage.getItem('modelhub_accent') || '').replace(/^blue$/, ''); /* blue is the default now */ } catch (e) { /* the defaults */ }
 }
 for (const [id, key] of [['#theme-select', 'modelhub_theme'], ['#accent-select', 'modelhub_accent']]) {
   $(id).addEventListener('change', () => { try { localStorage.setItem(key, $(id).value); } catch (e) { /* not kept */ } applyAppearance(); });

@@ -8,7 +8,7 @@ Read this before you change `app/static/style.css`, `app/static/index.html` or t
 
 - A white page. Cards and side lists are white boxes with a 1px light gray line and square corners. No shadows.
 - A two-part top: a thin light gray strip (search, account) and under it a white bar with the name and the sections as plain dark words. The current section has a bar under it.
-- One brand color: Printables orange, for the current section bar, the current sort, the main button and links. Everything else is black, white and gray.
+- One brand color: the blue of our own icon, for the current section bar, the current sort, the main button and links. Everything else is black, white and gray.
 - Model cards: a picture on top that fills the card, then the name in dark semi-bold text, then small gray numbers.
 - Buttons are nearly square (2px corners). The plain button is white with a gray line; it turns dark on hover.
 - Lists on the side are boxes split by 1px lines.
@@ -16,11 +16,11 @@ Read this before you change `app/static/style.css`, `app/static/index.html` or t
 What we change on purpose:
 
 - No Atlas Grotesk webfont. The app loads nothing from outside the container, so it asks for `Atlas Grotesk Web` first and falls back to system fonts.
-- Printables' orange `#fa6831` with white text is 3.0:1, under WCAG AA. In the light theme the orange is `#c2410c` (5.2:1 with white, 5.2:1 as text). In the dark theme it is `#fa6831` with dark text (5.8:1).
+- Printables' orange is not used. The default accent is the blue of our own icon: `#1f6fd1` with white text in the light theme, `#4f8ef7` with dark text in the dark theme.
 - Printables' gray text `#808080` is 3.9:1 on white; we use `#6b6b6b` (5.3:1).
 - Printables' blue links (`#3399ff`, 3.0:1) are not used: links are the accent color.
 - Model Hub keeps its dark theme, its "follow my device" choice and its accent choices. The default for a browser that has never picked is now **light**, like Printables. A browser that already picked a theme keeps it.
-- No Printables logo or wording. Model Hub keeps its own name.
+- No Printables logo, main color or wording. Model Hub keeps its own name.
 
 ## Colors
 
@@ -33,7 +33,7 @@ What we change on purpose:
 | `--control` | `#8c8c8c` | `#767676` | Borders of inputs, selects and plain buttons. 3:1 or more. |
 | `--text` | `#2a2a2a` | `#e8e8e8` | Body text and names. |
 | `--muted` | `#6b6b6b` | `#a3a3a3` | Meta, labels, numbers. 5:1 or more. |
-| `--accent` | `#c2410c` | `#fa6831` | Current section bar, main button, links, selection. |
+| `--accent` | `#1f6fd1` | `#4f8ef7` | Current section bar, main button, links, selection. |
 | `--accent-ink` | `#ffffff` | `#1c1c1c` | Text on `--accent`. |
 | `--thumb-bg` | `#f0f0f0` | `#161616` | Behind model pictures. |
 | `--ok` | `#1a7f45` | `#4cc17f` | Printed, done, in stock. |
@@ -41,9 +41,9 @@ What we change on purpose:
 | `--danger` | `#c62828` | `#ff6b6b` | Failed, over budget, delete. |
 | `--info` | `#1f6fd1` | `#6aa5ff` | Planned prints, groups. |
 
-Update badge: `#2a2a2a` on Printables yellow `#ffd714` (10:1).
+Update badge: `#2a2a2a` on a soft yellow `#f3cf6b` (9:1).
 
-Other accents (Settings, Appearance): blue `#1f6fd1` / `#4f8ef7`, green `#1a7f45` / `#3fbf7a`, purple `#7c4ddb` / `#a78bfa`, pink `#c2337a` / `#f472b6` (light / dark). "Orange" is the default. Each passes AA with `--accent-ink`.
+Other accents (Settings, Appearance): orange `#b4530a` / `#f0913f`, green `#1a7f45` / `#3fbf7a`, purple `#7c4ddb` / `#a78bfa`, pink `#c2337a` / `#f472b6` (light / dark). "Blue" is the default. Each passes AA with `--accent-ink`.
 
 ## Fonts
 
@@ -95,5 +95,5 @@ Other accents (Settings, Appearance): blue `#1f6fd1` / `#4f8ef7`, green `#1a7f45
 
 - Do not load webfonts, icons or scripts from outside the container.
 - Do not add shadows, gradients or rounded cards.
-- Do not put white text on the bright orange `#fa6831`.
+- Do not put white text on the bright dark-theme accents.
 - Do not hard-code colors in rules; use the tokens so both themes and all accents work.
