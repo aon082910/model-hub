@@ -1,4 +1,4 @@
-/* Model Hub. The look follows Printables' 3D Models pages; see DESIGN.md. */
+/* Model Hub. The layout follows Printables' 3D Models pages, the colors are our own; see DESIGN.md. */
 :root {
   color-scheme: light;
   --bg: #ffffff;
@@ -8,7 +8,7 @@
   --control: #8c8c8c;
   --text: #2a2a2a;
   --muted: #6b6b6b;
-  --accent: #c2410c;
+  --accent: #1f6fd1;
   --accent-ink: #ffffff;
   --thumb-bg: #f0f0f0;
   --ok: #1a7f45;
@@ -16,7 +16,7 @@
   --danger: #c62828;
   --info: #1f6fd1;
   --warn-soft: #fff4d6;
-  --flash: rgba(194, 65, 12, .18);
+  --flash: rgba(31, 111, 209, .18);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -27,7 +27,7 @@
   --control: #767676;
   --text: #e8e8e8;
   --muted: #a3a3a3;
-  --accent: #fa6831;
+  --accent: #4f8ef7;
   --accent-ink: #1c1c1c;
   --thumb-bg: #161616;
   --ok: #4cc17f;
@@ -35,7 +35,7 @@
   --danger: #ff6b6b;
   --info: #6aa5ff;
   --warn-soft: #3a2a14;
-  --flash: rgba(250, 104, 49, .25);
+  --flash: rgba(79, 142, 247, .25);
 }
 * { box-sizing: border-box; }
 body {
@@ -406,7 +406,7 @@ tr.flash td { animation: flash-row 1.2s ease-in-out 2; }
 .chart svg { width: 100%; height: auto; display: block; }
 .bar { fill: var(--accent); }
 .bar-label { fill: var(--muted); font-size: 9px; }
-.update-badge { background: #ffd714; color: #2a2a2a; border-radius: 2px; padding: 1px 9px; font-size: 12px; text-decoration: none; font-weight: 600; }
+.update-badge { background: #f3cf6b; color: #2a2a2a; border-radius: 2px; padding: 1px 9px; font-size: 12px; text-decoration: none; font-weight: 600; }
 
 /* ---------- Sliced files, activity ---------- */
 .sliced-row { padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -513,13 +513,13 @@ table.facts a, .stat-cards a, .panel table a { color: var(--accent); }
 .file-row a.button-link { color: inherit; }
 
 
-/* Accent choices (Settings, Appearance). Orange is the default; each pair is light / dark. */
-:root[data-accent="orange"] { --accent: #c2410c; }
+/* Accent choices (Settings, Appearance). Blue is the default; each pair is light / dark. */
+:root[data-accent="orange"] { --accent: #b4530a; }
 :root[data-accent="blue"] { --accent: #1f6fd1; }
 :root[data-accent="green"] { --accent: #1a7f45; }
 :root[data-accent="purple"] { --accent: #7c4ddb; }
 :root[data-accent="pink"] { --accent: #c2337a; }
-:root[data-theme="dark"][data-accent="orange"] { --accent: #fa6831; }
+:root[data-theme="dark"][data-accent="orange"] { --accent: #f0913f; }
 :root[data-theme="dark"][data-accent="blue"] { --accent: #4f8ef7; }
 :root[data-theme="dark"][data-accent="green"] { --accent: #3fbf7a; }
 :root[data-theme="dark"][data-accent="purple"] { --accent: #a78bfa; }
