@@ -299,7 +299,8 @@ def reset_admin_password(session: Session) -> dict:
     if second:
         session.delete(second)
         session.commit()
-    return {"username": name, "sessions_ended": ended, "second_step_removed": bool(second)}
+    return {"username": name, "sessions_ended": ended, "second_step_removed": bool(second),
+            "sso_link_removed": bool(second and second.oidc_key)}      # the hand-bound key lives in that row (S-OIDC-8, S-SETUP-7)
 
 
 def ensure_extension_api_key(session: Session) -> str:
@@ -356,14 +357,15 @@ def reset_login_limits() -> None:
 
 
 # ---------------------------------------------------------------- sessions (S-SESS-*)
-def new_session(session: Session, username: str) -> str:
-    """A new random token at every sign-in (S-SESS-5); only its SHA-256 is stored (S-SESS-3)."""
+def new_session(session: Session, username: str, via: str = "password") -> str:
+    """A new random token at every sign-in (S-SESS-5); only its SHA-256 is stored (S-SESS-3). `via` says how the sign-in
+    was proved: "password" or "sso" (S-OIDC-8: the administrator's hand bind needs a session a password sign-in made)."""
     from app.models import AuthSession
     now = time.time()
     for old in session.exec(select(AuthSession).where(AuthSession.expires_at < now)).all():
         session.delete(old)
     token = new_token()
-    session.add(AuthSession(token_hash=hash_token(token), username=username, expires_at=now + SESSION_TTL_SECONDS))
+    session.add(AuthSession(token_hash=hash_token(token), username=username, expires_at=now + SESSION_TTL_SECONDS, via=via))
     session.commit()
     return token
 
@@ -376,6 +378,17 @@ def session_username(session: Session, token: Optional[str]) -> Optional[str]:
     if not row or row.expires_at < time.time():
         return None
     return row.username
+
+
+def session_via(session: Session, token: Optional[str]) -> Optional[str]:
+    """How the session with this cookie token was made ("password", "sso"), or None for none, an ended one, or one made before 3.3."""
+    from app.models import AuthSession
+    if not token or len(token) > 200:
+        return None
+    row = session.exec(select(AuthSession).where(AuthSession.token_hash == hash_token(token))).first()
+    if not row or row.expires_at < time.time():
+        return None
+    return row.via
 
 
 def end_session(session: Session, token: Optional[str]) -> None:

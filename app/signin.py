@@ -82,6 +82,11 @@ def audit(session: Session, actor: str, summary: str) -> None:
     activity.record(session, _clean(actor, 80) or "unknown", "security", summary[:500])
 
 
+def admin_name(session: Session) -> str:
+    from app.auth import admin_name as _admin_name           # app.auth imports this module, so the import waits
+    return _admin_name(session)
+
+
 def _s(session: Session, key: str) -> str:
     return (get_setting(session, key, "") or "").strip()
 
@@ -165,7 +170,6 @@ def totp_enabled(session: Session, username: str) -> bool:
 
 def source_of(session: Session, username: str) -> str:
     """"admin", or the source of an AppUser row ("local", "ldap", "oidc"); "" for no such account."""
-    from app.auth import admin_name
     if username and username == admin_name(session):
         return "admin"
     row = session.exec(select(AppUser).where(AppUser.username == username)).first() if username else None
@@ -241,9 +245,10 @@ def _legacy_backup(code: str) -> Optional[str]:
     return hashlib.sha256(plain.encode()).hexdigest() if re.fullmatch(r"[0-9a-f]{8}", plain) else None
 
 
-def check_code(session: Session, username: str, code: str) -> Optional[str]:
+def check_code(session: Session, username: str, code: str, only_code: bool = False) -> Optional[str]:
     """Check a second-step code for an account with the second step on and use it up. Returns "code" (authenticator
-    app), "backup code" or "old backup code", or None for a wrong or replayed code (S-2FA-1, S-2FA-4)."""
+    app), "backup code" or "old backup code", or None for a wrong or replayed code (S-2FA-1, S-2FA-4). With only_code a
+    backup code is not accepted and is not used up (the hand bind of the administrator needs a code from the app, S-OIDC-8)."""
     row = security_row(session, username)
     if not row or not row.totp_enabled or not row.totp_secret or not isinstance(code, str):
         return None
@@ -255,6 +260,8 @@ def check_code(session: Session, username: str, code: str) -> Optional[str]:
                    {"step": step, "id": row.id})
         session.refresh(row)
         return "code" if ok else None                 # no row changed: that step was used meanwhile (replay)
+    if only_code:
+        return None
     old = row.backup_json
     hashes = _hashes(row)
     remaining, ok = use_backup_code(code, hashes)
@@ -512,9 +519,23 @@ def start(session: Session) -> OIDCStart:
     return oidc.start()
 
 
-def finish(session: Session, query: Mapping[str, Any], binding: str) -> AppUser:
-    """Check the provider's answer (S-OIDC-4), exchange the code, check the ID token (S-OIDC-5), ask who signed in, and
-    return that person's account (S-OIDC-7, S-OIDC-8). Raises SignInError or OIDCError."""
+class Answer:
+    """What a checked provider answer says: who it is (`key`, `name`), and, for a link round-trip, the account it was started for."""
+    def __init__(self, key: str, name: str, link: str, subject: str):
+        self.key, self.name, self.link, self.subject = key, name, link, subject
+
+
+class Who:
+    """The login a single sign-on answer belongs to. `hand_bound` is true for the administrator's hand-bound key (S-OIDC-8): that
+    sign-in still gets the app's own second step unless `oidc_provider_2fa` is on (S-OIDC-10)."""
+    def __init__(self, username: str, hand_bound: bool = False):
+        self.username, self.hand_bound = username, hand_bound
+
+
+def verify_answer(session: Session, query: Mapping[str, Any], binding: str) -> Answer:
+    """Check the provider's answer (S-OIDC-4), exchange the code, check the ID token (S-OIDC-5) and ask who signed in. It
+    does not look for an account: `sign_in_account` does that for a sign-in, `bind_admin_key` for a link round-trip.
+    Raises SignInError or OIDCError."""
     if not oidc_enabled(session):
         raise SignInError("Single sign-on is not set up")
     oidc, doc = _provider_for(session)
@@ -550,4 +571,66 @@ def finish(session: Session, query: Mapping[str, Any], binding: str) -> AppUser:
     domains = [d.strip().lower().lstrip("@") for d in re.split(r"[,\s;]+", _s(session, "oidc_allowed_domains")) if d.strip()]
     if domains and (info.get("email_verified") is False or email.rpartition("@")[2].lower() not in domains):
         raise SignInError("Your e-mail address is not from a domain that may sign in here")
-    return oidc_account(session, claims.key, name, outside_role(session, "oidc_role"), _s(session, "oidc_auto_create") == "true")
+    return Answer(claims.key, name, cb.link, claims.subject)
+
+
+def sign_in_account(session: Session, answer: Answer) -> Who:
+    """The login of a single sign-on identity (S-OIDC-7, S-OIDC-8): the administrator's hand-bound key first, then the
+    accounts `oidc_account` knows. Raises SignInError."""
+    holder = session.exec(select(UserSecurity).where(UserSecurity.oidc_key == answer.key)).first()
+    if holder:
+        if holder.username != admin_name(session):
+            raise SignInError("Your provider account is tied to an account here that does not use single sign-on")
+        return Who(holder.username, hand_bound=True)
+    return Who(oidc_account(session, answer.key, answer.name, outside_role(session, "oidc_role"), _s(session, "oidc_auto_create") == "true").username)
+
+
+def provider_two_factor(session: Session) -> bool:
+    """The app setting `oidc_provider_2fa` (off by default): this app's client at the provider requires the provider's own second
+    factor, so a hand-bound sign-in skips the app's second step (S-OIDC-10)."""
+    return _s(session, "oidc_provider_2fa") == "true"
+
+
+# ---------------------------------------------------------------- the administrator's hand bind (S-OIDC-8)
+def admin_link_state(session: Session) -> bool:
+    """True while a single sign-on key is bound by hand to the administrator."""
+    row = security_row(session, admin_name(session))
+    return bool(row and row.oidc_key)
+
+
+def start_link(session: Session, username: str) -> OIDCStart:
+    """A link round-trip at the provider for this account: its callback says which account it was started for."""
+    if not oidc_enabled(session):
+        raise SignInError("Single sign-on is not set up")
+    oidc, _ = _provider_for(session)
+    return oidc.start_link(username)
+
+
+def bind_admin_key(session: Session, username: str, key: str) -> None:
+    """Bind the provider identity to the administrator (S-OIDC-8). Only with the second step on and no key yet, and only
+    when no other account has this key (a compare-and-swap, S-OIDC-7). Logged. Raises SignInError."""
+    if username != admin_name(session):
+        raise SignInError("Only the administrator account can be linked by hand")
+    row = security_row(session, username)
+    if not row or not row.totp_enabled:
+        raise SignInError("Turn on two-step sign-in first, then link single sign-on")
+    if row.oidc_key:
+        raise SignInError("This account is already linked to single sign-on")
+    if session.exec(select(AppUser).where(AppUser.external_id == key)).first() or \
+            session.exec(select(UserSecurity).where(UserSecurity.oidc_key == key)).first():
+        raise SignInError("That provider account is already tied to an account here")
+    if not _swap(session, "UPDATE usersecurity SET oidc_key = :key WHERE id = :id AND oidc_key IS NULL AND totp_enabled = 1",
+                 {"key": key, "id": row.id}):
+        raise SignInError("The account changed while linking. Try again")
+    audit(session, username, "Single sign-on key bound to the administrator by hand")
+
+
+def unbind_admin_key(session: Session, username: str) -> bool:
+    """Take the hand-bound key away (S-OIDC-8). Logged."""
+    row = security_row(session, username)
+    if not row or not row.oidc_key:
+        return False
+    if not _swap(session, "UPDATE usersecurity SET oidc_key = NULL WHERE id = :id AND oidc_key IS NOT NULL", {"id": row.id}):
+        return False
+    audit(session, username, "Single sign-on key removed from the administrator")
+    return True

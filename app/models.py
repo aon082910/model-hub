@@ -533,6 +533,7 @@ class AuthSession(SQLModel, table=True):
     username: str = Field(index=True)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     expires_at: float = 0                  # unix time
+    via: Optional[str] = None              # "password" for a session a password sign-in made, "sso" for single sign-on; None for one made before 3.3
 
 
 class UserSecurity(SQLModel, table=True):
@@ -543,6 +544,7 @@ class UserSecurity(SQLModel, table=True):
     totp_enabled: bool = False
     last_counter: int = 0                  # the newest code step used, so a code cannot be used twice
     backup_json: Optional[str] = None      # sha256 hashes of the unused backup codes
+    oidc_key: Optional[str] = Field(default=None, index=True)   # single sign-on `<issuer>|<sub>` bound to the administrator by hand (S-OIDC-8); deleting the row removes it
     backup_v2: Optional[bool] = None       # True: a set of 80-bit codes (spec 2.0); None on rows from 3.0 and older (8 hex characters, kept until used)
     created_at: datetime = Field(default_factory=datetime.utcnow)
 

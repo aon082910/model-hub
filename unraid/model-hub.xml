@@ -41,6 +41,9 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-21</Date>
   <Changes>
+### 3.3.0
+New: the administrator can link their own login to single sign-on, by hand. Turn on two-step sign-in, then in Settings > Sign-in security choose "Link ... to your login": enter your password and a current code from the authenticator app, then approve at your provider. After that you can sign in with single sign-on as the administrator too. By default Model Hub still asks for its own code afterwards; switch on "My provider already asks for a second factor for this app" only if the provider's client for Model Hub requires one. Two-step sign-in cannot be switched off while the link exists: remove the link first. Nothing changes for anyone who does not link.
+
 ### 3.2.0
 Sign-in moves to AoN Sign-In 2.1.0. Existing accounts, passwords, two-step codes and single sign-on logins keep working.
 Authenticator secrets are now stored encrypted, with the key in signin.key in /config (a plain /config backup covers it). Changing your password now asks for a code while the second step is on, and a correct password counts toward the sign-in limit until the code is right.

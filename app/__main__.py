@@ -24,6 +24,8 @@ def reset_password() -> int:
     print(f"The password of the administrator {done['username']} is cleared and {done['sessions_ended']} session(s) ended.")
     if done["second_step_removed"]:
         print("Its two-step sign-in was removed too; set it up again after signing in.")
+    if done.get("sso_link_removed"):
+        print("Its single sign-on link was removed too; link it again from Settings after signing in.")
     print("The server log (Unraid: Docker > ModelHub > Logs, or `docker logs ModelHub`) shows a new setup code within a minute.")
     print("Open Model Hub from your home network and enter that code to set a new password.")
     return 0
