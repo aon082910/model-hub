@@ -39,8 +39,13 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Date>2026-12-20</Date>
+  <Date>2026-12-21</Date>
   <Changes>
+### 3.2.0
+Sign-in moves to AoN Sign-In 2.1.0. Existing accounts, passwords, two-step codes and single sign-on logins keep working.
+Authenticator secrets are now stored encrypted, with the key in signin.key in /config (a plain /config backup covers it). Changing your password now asks for a code while the second step is on, and a correct password counts toward the sign-in limit until the code is right.
+If you reach the app through the Cloudflare tunnel or a reverse proxy, set Trusted proxies: since AoN Sign-In 2.1, 50 failed sign-ins in 15 minutes from one address block that address for every user, so with it empty 50 wrong tries by anyone lock everyone out for up to 15 minutes. Back up /config including signin.key.
+
 ### 3.1.1
 Adding a person in People whose name is already taken now always says so
 ("There is already a login called ...") instead of failing with a server
