@@ -102,6 +102,8 @@ def test_two_step_signin_end_to_end(authed, member):
     begun = c.post("/api/auth/2fa/begin").json()
     secret = begun["secret"]
     assert re.fullmatch(r"[A-Z2-7]{32}", secret) and begun["uri"].startswith("otpauth://totp/")
+    head = begun["qr"].split(">", 1)[0]                          # the page sets the size, so the picture must scale: a viewBox, no fixed size
+    assert re.search(r'viewBox="0 0 (\d+) \1"', head) and "width=" not in head and "height=" not in head
     assert c.post("/api/auth/2fa/enable", json={"code": "000000"}).status_code == 400
     assert get_setting(Session(engine), "auth_username") is not None
     step = totp_verify(secret, totp_code(secret))

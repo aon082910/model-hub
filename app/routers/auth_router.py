@@ -377,7 +377,8 @@ def two_step_begin(request: Request, session: Session = Depends(get_session)):
         raise HTTPException(409, str(e))
     try:
         import segno
-        begun["qr"] = segno.make(begun["uri"], error="m").svg_inline(scale=5, border=2, dark="#000", light="#fff")
+        # omitsize gives the picture a viewBox: without one the page cuts the code off when it sets the size
+        begun["qr"] = segno.make(begun["uri"], error="m").svg_inline(border=2, dark="#000", light="#fff", omitsize=True)
     except Exception:
         begun["qr"] = None                          # the secret can still be typed into the app
     return begun
