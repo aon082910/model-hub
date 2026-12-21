@@ -34,7 +34,9 @@ SSO_LIMIT_NAME = "(single sign-on)"
 class OIDCError(Exception):
     """Every OIDC check raises this. kind says which rule failed: "config", "state", "provider",
     "binding", "code", "malformed", "alg", "iss", "aud", "azp", "exp", "iat", "nbf", "nonce", "sub",
-    "endpoint", "discovery", "full". The message holds no code, token, state or nonce (S-LOG-1)."""
+    "endpoint", "discovery", "full", "id_token" (2.0.1: the token answer has no id_token, id_token_from),
+    "token" (2.1, sso.py: the token endpoint could not be reached or refused).
+    The message holds no code, token, state or nonce (S-LOG-1)."""
 
     def __init__(self, kind: str) -> None:
         super().__init__(f"OIDC sign-in refused ({kind})")
@@ -193,6 +195,25 @@ def check_id_token(id_token: str, issuer: str, client_id: str, nonce: str, now: 
     return IDClaims(_trim(issuer), sub, c)
 
 
+def id_token_from(answer: Mapping[str, Any] | None) -> str:
+    """The id_token of the token endpoint's decoded JSON answer (S-OIDC-5). A missing, empty or non-string
+    id_token raises OIDCError("id_token"): the sign-in fails. Pass the result to check_id_token."""
+    v = answer.get("id_token") if isinstance(answer, Mapping) else None
+    if not isinstance(v, str) or not v:
+        raise OIDCError("id_token")
+    return v
+
+
+def sso_needs_second_step(admin: bool, provider_two_factor: bool) -> bool:
+    """Whether an SSO sign-in must still pass the app's own second step (S-OIDC-8, S-OIDC-10, 2.0.1). Only a
+    hand-bound admin account does, and only while the app setting OIDC_PROVIDER_2FA (provider_two_factor; off
+    by default) is off. Turn that setting on only when the app's client at the provider requires the
+    provider's second factor (Authelia: authorization_policy: two_factor). Other SSO accounts never do. admin
+    means "this key was bound by hand" (2.0.2), not "the account is an admin now": pass True for every hand-bound
+    key, so a demoted admin keeps the second step."""
+    return bool(admin) and not bool(provider_two_factor)
+
+
 @dataclass
 class OIDCStart:
     """Send the browser to url, and put binding in a cookie: session_cookie(name, binding, secure,
@@ -204,12 +225,14 @@ class OIDCStart:
 
 @dataclass
 class OIDCCallback:
-    """A good callback: post token_form(cb) to the token endpoint, then check_id_token(..., cb.nonce)."""
+    """A good callback: post token_form(cb) to the token endpoint, then check_id_token(..., cb.nonce).
+    link is the account given to start_link, or "" for a sign-in started with start (S-OIDC-8)."""
 
     code: str
     verifier: str
     nonce: str
     redirect_url: str
+    link: str = ""
 
 
 @dataclass
@@ -218,6 +241,7 @@ class _Pending:
     nonce: str
     binding: str  # hash_token of the cookie value
     expires: float
+    link: str = ""  # start_link's account; "" for a sign-in
 
 
 def _header_value(query: Mapping[str, Any], name: str) -> str:
@@ -246,6 +270,18 @@ class OIDC:
 
     def start(self) -> OIDCStart:
         """Make a new sign-in (S-OIDC-1 to S-OIDC-3). Raises OIDCError("config") or OIDCError("full")."""
+        return self._start("")
+
+    def start_link(self, account: str) -> OIDCStart:
+        """Start a link round-trip for a signed-in account (S-OIDC-8 hand bind): the same flow as start, but
+        the callback returns link = account. The app binds the ID token's key to that account only if the
+        session making the callback is still that account; it makes no new session. An empty account
+        raises OIDCError("config")."""
+        if not isinstance(account, str) or not account:
+            raise OIDCError("config")
+        return self._start(account)
+
+    def _start(self, link: str) -> OIDCStart:
         scope = self._scope()
         try:
             ru = urlsplit(self.redirect_url or "")
@@ -263,7 +299,7 @@ class OIDC:
                     del self._pending[k]
                 if len(self._pending) >= self.max_pending:
                     raise OIDCError("full")
-            self._pending[state] = _Pending(verifier, nonce, hash_token(binding), now + OIDC_STATE_TTL)
+            self._pending[state] = _Pending(verifier, nonce, hash_token(binding), now + OIDC_STATE_TTL, link)
         q = urlencode({"response_type": "code", "client_id": self.client_id, "redirect_uri": self.redirect_url,
                        "scope": scope, "state": state, "nonce": nonce, "code_challenge": pkce_challenge(verifier),
                        "code_challenge_method": "S256"})
@@ -288,7 +324,7 @@ class OIDC:
         code = _header_value(query, "code")
         if not code:
             raise OIDCError("code")
-        return OIDCCallback(code, p.verifier, p.nonce, self.redirect_url)
+        return OIDCCallback(code, p.verifier, p.nonce, self.redirect_url, p.link)
 
     def token_form(self, cb: OIDCCallback) -> dict[str, str]:
         """The body of the token request (S-OIDC-4). A confidential client adds its secret from settings."""

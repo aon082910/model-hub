@@ -24,6 +24,8 @@ from . import (
     check_endpoint,
     check_id_token,
     hash_backup_code,
+    id_token_from,
+    sso_needs_second_step,
     is_machine,
     new_backup_codes,
     new_token,
@@ -271,3 +273,53 @@ def test_oidc_check_id_token_method():
                                                  "iat": 990, "nonce": "n1"}) + ".x"
     from .oidc import OIDCCallback
     assert o.check_id_token(tok, OIDCCallback("c", "v", "n1", "https://app.example/cb")).key == "https://idp.example|s1"
+
+
+# 2.0.1 sections: id_token_from and oidc_link.
+
+
+@pytest.mark.parametrize("c", CASES["id_token_from"], ids=_ids("id_token_from"))
+def test_id_token_from(c):
+    got, kind = _kind(lambda: id_token_from(c["answer"]))
+    if c["ok"]:
+        assert kind == "ok" and got == c["id_token"]
+    else:
+        assert kind == "id_token" and got is None
+
+
+@pytest.mark.parametrize("c", CASES["sso_second_step"], ids=_ids("sso_second_step"))
+def test_sso_second_step(c):
+    assert sso_needs_second_step(c["admin"], c["provider_two_factor"]) is c["second_step"]
+
+
+@pytest.mark.parametrize("c", CASES["oidc_link"], ids=_ids("oidc_link"))
+def test_oidc_link(c):
+    cfg = c["config"]
+    clock = [1800000000.0]
+    o = OIDC(cfg["issuer"], cfg["client_id"], cfg["redirect_url"], cfg["authorization_endpoint"], now=lambda: clock[0])
+    states, bindings = [], []
+
+    def pick(which, lst):
+        return {"last": lst[-1] if lst else "", "first": lst[0] if lst else "", "none": ""}.get(which, new_token())
+
+    for i, st in enumerate(c["steps"]):
+        if st["op"] == "advance":
+            clock[0] += st["seconds"]
+        elif st["op"] in ("start", "start_link"):
+            fn = o.start if st["op"] == "start" else (lambda: o.start_link(st["account"]))
+            s, got = _kind(fn)
+            assert got == st["want"], (i, st)
+            if s is None:
+                continue
+            q = {k: v[0] for k, v in parse_qs(urlsplit(s.url).query).items()}
+            assert q["code_challenge_method"] == "S256" and q["nonce"]
+            states.append(q["state"])
+            bindings.append(s.binding)
+        elif st["op"] == "callback":
+            cb, got = _kind(lambda: o.callback({"state": pick(st["state"], states), "code": st["code"]},
+                                               pick(st["binding"], bindings)))
+            assert got == st["want"], (i, st)
+            if cb is not None and "link" in st:
+                assert cb.link == st["link"], (i, st)
+        else:
+            pytest.fail(f"unknown op {st['op']}")
