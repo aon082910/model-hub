@@ -6112,14 +6112,22 @@ $('#regen-key-btn').addEventListener('click', async () => {
 });
 
 $('#change-password-btn').addEventListener('click', async () => {
-  const res = await fetch('/api/auth/change-password', {
+  const send = (code) => fetch('/api/auth/change-password', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       current_password: $('#cur-password').value,
       new_password: $('#new-password').value,
+      ...(code ? { code } : {}),
     }),
   });
-  const data = await res.json().catch(() => ({}));
+  let res = await send();
+  let data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.code_required) {            // two-step sign-in is on: the password change needs a code too
+    const code = prompt('A current code from your authenticator app (or a backup code):');
+    if (code === null) return;
+    res = await send(code.trim());
+    data = await res.json().catch(() => ({}));
+  }
   $('#account-status').textContent = res.ok ? 'Password changed.' : (data.detail || 'Failed.');
   if (res.ok) { $('#cur-password').value = ''; $('#new-password').value = ''; }
 });
@@ -6174,7 +6182,12 @@ $('#whoami-password').addEventListener('click', async () => {
   if (current === null) return;
   const next = prompt('A new password (12 or more characters):');
   if (next === null) return;
-  const res = await jsonRequest('POST', '/api/auth/me/password', { current_password: current, new_password: next });
+  let res = await jsonRequest('POST', '/api/auth/me/password', { current_password: current, new_password: next });
+  if (res.status === 401 && (await res.clone().json().catch(() => ({}))).code_required) {   // two-step sign-in is on: a code too
+    const code = prompt('A current code from your authenticator app (or a backup code):');
+    if (code === null) return;
+    res = await jsonRequest('POST', '/api/auth/me/password', { current_password: current, new_password: next, code: code.trim() });
+  }
   showNotice(res.ok ? 'Password changed.' : await sourceErrorText(res));
 });
 

@@ -32,6 +32,7 @@ async def lifespan(app):
         apply_env_password(session)              # S-ACCT-5: a password still in AUTH_PASSWORD is cleared
         from app import signin
         signin.upgrade_settings(session)          # the single sign-on callback address is a setting from 3.1 (S-OIDC-9)
+        signin.ensure_key(session)                # the key for authenticator secrets, made here and never by reset-password (S-2FA-9)
         ensure_setup(session)                     # prints the first-login code to the log while the administrator has no password
     tasks = [asyncio.create_task(_background_scan_loop())]
     if not os.environ.get("MODELHUB_DISABLE_SCHEDULER"):          # (tests switch the timers off)
