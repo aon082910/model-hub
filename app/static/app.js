@@ -5654,6 +5654,7 @@ async function loadTwoStep() {
   const res = await fetch('/api/auth/me');
   if (!res.ok) return;
   const me = await res.json();
+  renderSsoLink(me);
   if (!me.can_two_step) {
     box.textContent = me.source === 'oidc' ? 'You sign in with single sign-on: your provider asks for the second step.' : 'Sign in with your own login to use two-step sign-in.';
     return;
@@ -5693,18 +5694,42 @@ async function loadTwoStep() {
     };
   };
 }
+// The administrator links their own login to single sign-on by hand (S-OIDC-8): password and a code from the app, then the provider.
+function renderSsoLink(me) {
+  const box = $('#sso-link-box');
+  if (!box) return;
+  if (!me.sso_available) { box.innerHTML = ''; return; }
+  const name = esc(ssoInfo.sso_name || 'single sign-on');
+  const proof = '<input id="sso-link-password" type="password" autocomplete="current-password" placeholder="Your password">';
+  if (me.sso_linked) {
+    box.innerHTML = `<p><b>${name} is linked</b> to your login: you can also sign in with it. Remove the link to turn two-step sign-in off.</p><div class="row">${proof}<input id="sso-link-code" placeholder="Code or backup code" autocomplete="one-time-code" maxlength="12"><button id="sso-unlink">Remove the link</button><span id="sso-link-msg" class="muted"></span></div>`;
+    $('#sso-unlink').onclick = async () => {
+      const r = await jsonRequest('POST', '/api/auth/sso-link/remove', { password: $('#sso-link-password').value, code: $('#sso-link-code').value.trim() });
+      if (r.ok) loadTwoStep(); else $('#sso-link-msg').textContent = await sourceErrorText(r);
+    };
+  } else if (me.totp) {
+    box.innerHTML = `<p><b>Link ${name} to your login</b> (optional). Only you can do this, here, with your password and a code from your authenticator app (a backup code does not work). Then you can sign in with ${name} as well.</p><div class="row">${proof}<input id="sso-link-code" placeholder="6-digit code" inputmode="numeric" autocomplete="one-time-code" maxlength="8"><button id="sso-link-start">Link ${name}</button><span id="sso-link-msg" class="muted"></span></div>`;
+    $('#sso-link-start').onclick = async () => {
+      const r = await jsonRequest('POST', '/api/auth/sso-link', { password: $('#sso-link-password').value, code: $('#sso-link-code').value.trim() });
+      if (r.ok) location.href = (await r.json()).url; else $('#sso-link-msg').textContent = await sourceErrorText(r);
+    };
+  } else {
+    box.innerHTML = `<p class="muted">To link ${name} to your login, turn on two-step sign-in first.</p>`;
+  }
+}
 function loadSignin(s) {
   $('#sso-redirect').textContent = s.oidc_redirect_url || (location.origin + '/api/auth/oidc/callback');
   for (const k of SIGNIN_PLAIN) $('#' + k.replace(/_/g, '-')).value = s[k] || '';
   hintedSecret($('#oidc-client-secret'), !!s.oidc_client_secret, 'Saved (type a new one to replace it)');
   $('#oidc-role').value = s.oidc_role === 'member' ? 'member' : 'viewer';
   $('#oidc-auto-create').checked = s.oidc_auto_create === 'true';
+  $('#oidc-provider-2fa').checked = s.oidc_provider_2fa === 'true';
   $('#ldap-role').value = s.ldap_role === 'member' ? 'member' : 'viewer';
   $('#ldap-auto-create').checked = s.ldap_auto_create === 'true';
   loadTwoStep();
 }
 $('#signin-save').addEventListener('click', async () => {
-  const body = { oidc_role: $('#oidc-role').value, oidc_auto_create: $('#oidc-auto-create').checked ? 'true' : '', ldap_role: $('#ldap-role').value, ldap_auto_create: $('#ldap-auto-create').checked ? 'true' : 'false' };
+  const body = { oidc_role: $('#oidc-role').value, oidc_auto_create: $('#oidc-auto-create').checked ? 'true' : '', oidc_provider_2fa: $('#oidc-provider-2fa').checked ? 'true' : '', ldap_role: $('#ldap-role').value, ldap_auto_create: $('#ldap-auto-create').checked ? 'true' : 'false' };
   for (const k of SIGNIN_PLAIN) body[k] = $('#' + k.replace(/_/g, '-')).value.trim();
   if ($('#oidc-client-secret').value) body.oidc_client_secret = $('#oidc-client-secret').value;
   $('#signin-status').textContent = (await saveSetting(body)) ? 'Saved.' : 'Could not save.';
@@ -6273,11 +6298,23 @@ async function boot() {
   const who = await fetch('/api/auth/me');
   if (who.status === 401) {
     showAuthOverlay('login');
-    const problem = new URLSearchParams(location.search).get('sso_error');
+    const params = new URLSearchParams(location.search);
+    const problem = params.get('sso_error');
     if (problem) { $('#auth-status').textContent = problem; history.replaceState(null, '', location.pathname + location.hash); }
+    if (params.get('sso_step')) {            // the provider knows you: Model Hub still asks for its own code (the pending step is in a cookie)
+      $('#auth-code-label').classList.remove('hidden');
+      $('#auth-status').textContent = 'Enter the code from your authenticator app (or a backup code)';
+      history.replaceState(null, '', location.pathname + location.hash);
+      $('#login-code').focus();
+    }
     return;
   }
   applyUser(await who.json());
+  const back = new URLSearchParams(location.search);
+  if (back.get('sso_linked') || back.get('sso_error')) {      // the answer of a link round-trip (signed in already)
+    history.replaceState(null, '', location.pathname + location.hash);
+    alert(back.get('sso_linked') ? 'Single sign-on is linked to your login. Sign out to try it.' : back.get('sso_error'));
+  }
   await loadViewerColor();
   route();
   refreshFollowBadge();

@@ -7,13 +7,13 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from sqlmodel import Session, select
 
 from app import signin
-from app.aon_signin import OIDC_STATE_TTL, SECOND_STEP_TTL, OIDCError, PendingFullError, StepBusyError, StepEndedError, session_cookie
+from app.aon_signin import OIDC_STATE_TTL, sso_needs_second_step, SECOND_STEP_TTL, OIDCError, PendingFullError, StepBusyError, StepEndedError, session_cookie
 
 from app.db import get_session
 from app.settings_store import get_setting, set_setting
 from app.auth import (
     admin_name, authenticate, check_write, claim, ensure_setup, ensure_extension_api_key, is_configured, is_local, login_key,
-    new_session, end_session, end_user_sessions, sign_out_everyone, set_session_cookie, clear_session_cookie,
+    new_session, session_username, session_via, end_session, end_user_sessions, sign_out_everyone, set_session_cookie, clear_session_cookie,
     hash_password, verify_password, password_problem, client_ip as _client_ip, is_https,
     ClaimError, SetupBusyError, LIMITER, LIMIT_WAIT_SECONDS, SSO_LIMIT_NAME, SESSION_COOKIE,
 )
@@ -77,8 +77,8 @@ def setup(payload: dict, request: Request, response: Response, session: Session 
     return {"status": "ok"}
 
 
-def _start_session(request: Request, response, username: str, session: Session) -> str:
-    token = new_session(session, username)
+def _start_session(request: Request, response, username: str, session: Session, via: str = "password") -> str:
+    token = new_session(session, username, via)
     set_session_cookie(request, response, token)
     return token
 
@@ -129,6 +129,9 @@ def login(payload: dict, request: Request, response: Response, session: Session 
     return {"status": "ok"}
 
 
+_SSO_STEPS: dict = {}      # pending second steps that began at the provider (a hand-bound sign-in), by token: their session is an SSO session
+
+
 def _set_step_cookie(request: Request, response, token: str) -> None:
     response.set_cookie(**session_cookie(signin.STEP_COOKIE, token, is_https(request), SECOND_STEP_TTL))
 
@@ -175,7 +178,7 @@ def _second_step(request: Request, session: Session, token: str, code) -> JSONRe
     LIMITER.success(key)
     out = JSONResponse({"status": "ok"})
     _clear_cookie(request, out, signin.STEP_COOKIE)
-    _start_session(request, out, username, session)
+    _start_session(request, out, username, session, via="sso" if _SSO_STEPS.pop(token, None) else "password")
     if used.get("kind") != "code":
         signin.audit(session, username, f"Used a {used.get('kind')} to sign in")       # S-2FA-7 (never the code itself)
     signin.audit(session, username, f"Signed in from {client} (second step: {used.get('kind')})")
@@ -213,31 +216,134 @@ def oidc_start(request: Request, session: Session = Depends(get_session)):
     return response
 
 
+def _sso_failed(request: Request, session: Session, key: str, e: Exception) -> RedirectResponse:
+    LIMITER.fail(key)
+    if isinstance(e, OIDCError):                       # the kind only: never the code, state, nonce or a token (S-LOG-1)
+        shown, logged = SSO_REFUSED.get(e.kind, "Single sign-on failed. Try again"), f"refused ({e.kind})"
+    else:
+        shown = logged = str(e)
+    signin.audit(session, "unknown", f"Failed single sign-on from {_client_ip(request)}: {logged}")
+    response = RedirectResponse("/?sso_error=" + quote(shown[:200]), status_code=302)
+    _clear_cookie(request, response, signin.OIDC_COOKIE)
+    return response
+
+
+def _remember_sso_step(token: str) -> None:
+    for old in [k for k in _SSO_STEPS if signin.SECOND_STEPS.peek(k) is None]:       # steps that ended or ran out
+        _SSO_STEPS.pop(old, None)
+    _SSO_STEPS[token] = True
+
+
 @router.get("/oidc/callback")
 def oidc_callback(request: Request, session: Session = Depends(get_session)):
-    """The provider's answer (S-OIDC-4 to S-OIDC-10). No second step follows: the provider does its own."""
+    """The provider's answer (S-OIDC-4 to S-OIDC-10). A link round-trip (the administrator's hand bind) binds a key and makes
+    no session. A sign-in of the hand-bound administrator waits for the app's own second step unless the provider's is trusted
+    (`oidc_provider_2fa`); every other sign-in skips it: the provider does its own."""
     client_ip = _client_ip(request)
     key = login_key(request, SSO_LIMIT_NAME)
     if LIMITER.blocked(key):
         raise _too_many()
     try:
-        user = signin.finish(session, dict(request.query_params), request.cookies.get(signin.OIDC_COOKIE, ""))
+        answer = signin.verify_answer(session, dict(request.query_params), request.cookies.get(signin.OIDC_COOKIE, ""))
+        if answer.link:
+            return _finish_link(request, session, key, answer)
+        who = signin.sign_in_account(session, answer)
+        if who.hand_bound and sso_needs_second_step(True, signin.provider_two_factor(session)):
+            if not signin.totp_enabled(session, who.username):
+                raise signin.SignInError("Two-step sign-in is off for this account. Remove the single sign-on link in Settings, or turn two-step sign-in on")
     except (signin.SignInError, OIDCError) as e:
-        LIMITER.fail(key)
-        if isinstance(e, OIDCError):                       # the kind only: never the code, state, nonce or a token (S-LOG-1)
-            shown, logged = SSO_REFUSED.get(e.kind, "Single sign-on failed. Try again"), f"refused ({e.kind})"
-        else:
-            shown = logged = str(e)
-        signin.audit(session, "unknown", f"Failed single sign-on from {client_ip}: {logged}")
-        response = RedirectResponse("/?sso_error=" + quote(shown[:200]), status_code=302)
+        return _sso_failed(request, session, key, e)
+    if who.hand_bound and sso_needs_second_step(True, signin.provider_two_factor(session)):
+        # S-OIDC-8: no session yet. A pending second step, counted like the password step (client address and user name).
+        LIMITER.fail(login_key(request, who.username))
+        try:
+            token = signin.SECOND_STEPS.begin(who.username)
+        except PendingFullError:
+            return _sso_failed(request, session, key, signin.SignInError("Too many sign-ins are waiting. Try again in a few minutes"))
+        _remember_sso_step(token)
+        LIMITER.success(key)
+        response = RedirectResponse("/?sso_step=1", status_code=302)
         _clear_cookie(request, response, signin.OIDC_COOKIE)
+        _set_step_cookie(request, response, token)
+        signin.audit(session, who.username, f"Single sign-on from {client_ip} waits for the second step")
         return response
     LIMITER.success(key)
     response = RedirectResponse("/", status_code=302)
     _clear_cookie(request, response, signin.OIDC_COOKIE)
-    _start_session(request, response, user.username, session)
-    signin.audit(session, user.username, f"Signed in with single sign-on from {client_ip}")
+    _start_session(request, response, who.username, session, via="sso")
+    signin.audit(session, who.username, f"Signed in with single sign-on from {client_ip}")
     return response
+
+
+def _finish_link(request: Request, session: Session, key: str, answer) -> RedirectResponse:
+    """The callback of a link round-trip (S-OIDC-8): the key binds only if the browser's session is a password session of the
+    account the round-trip was started for. No session is made or changed."""
+    token = request.cookies.get(SESSION_COOKIE)
+    named = session_username(session, token)
+    if not named or named != answer.link or session_via(session, token) != "password":
+        raise signin.SignInError("Sign in with your password in this browser, then link single sign-on again")
+    signin.bind_admin_key(session, named, answer.key)
+    LIMITER.success(key)
+    response = RedirectResponse("/?sso_linked=1", status_code=302)
+    _clear_cookie(request, response, signin.OIDC_COOKIE)
+    return response
+
+
+def _admin_password_session(request: Request, session: Session) -> str:
+    """The administrator's name, if this request is the administrator's own password session (S-OIDC-8: not an SSO session, not
+    a proxy header, not a token)."""
+    user = getattr(request.state, "user", None) or {}
+    if user.get("role") != "admin" or user.get("via") != "session":
+        raise HTTPException(403, "Only the administrator can link single sign-on, from a session a password sign-in made")
+    if session_via(session, request.cookies.get(SESSION_COOKIE)) != "password":
+        raise HTTPException(403, "Sign out and sign in again with your password to link single sign-on")
+    return user["username"]
+
+
+@router.post("/sso-link")
+def sso_link_begin(payload: dict, request: Request, session: Session = Depends(get_session)):
+    """The administrator binds a single sign-on identity to their own account, by hand (S-OIDC-8): the password and a current
+    code from the authenticator app (a backup code is not enough), then a round-trip at the provider."""
+    name = _admin_password_session(request, session)
+    if not signin.oidc_enabled(session):
+        raise HTTPException(404, "Single sign-on is not set up")
+    if not signin.totp_enabled(session, name):
+        raise HTTPException(409, "Turn on two-step sign-in first, then link single sign-on")
+    if signin.admin_link_state(session):
+        raise HTTPException(409, "This account is already linked to single sign-on. Remove the link first")
+    key, sso_key = login_key(request, name), login_key(request, SSO_LIMIT_NAME)
+    if LIMITER.blocked(key) or LIMITER.blocked(sso_key):
+        raise _too_many()
+    password, code = payload.get("password", ""), payload.get("code", "")
+    if not isinstance(password, str) or not isinstance(code, str):
+        raise HTTPException(400, "Password and code must be text")
+    ok = verify_password(password, get_setting(session, "auth_password_hash") or "") and signin.check_code(session, name, code, only_code=True) == "code"
+    if not ok:
+        LIMITER.fail(key)
+        signin.audit(session, name, f"Wrong password or code to link single sign-on from {_client_ip(request)}")
+        raise HTTPException(401, "The password or the code from your authenticator app is not right (a backup code does not work here)")
+    LIMITER.success(key)
+    try:
+        begun = signin.start_link(session, name)
+    except (signin.SignInError, OIDCError) as e:
+        LIMITER.fail(sso_key)
+        signin.audit(session, name, f"Single sign-on link could not start: {'refused (' + e.kind + ')' if isinstance(e, OIDCError) else e}")
+        raise HTTPException(502, "Single sign-on is not available right now" if isinstance(e, OIDCError) else str(e))
+    out = JSONResponse({"url": begun.url})
+    out.set_cookie(**session_cookie(signin.OIDC_COOKIE, begun.binding, is_https(request), OIDC_STATE_TTL))
+    signin.audit(session, name, "Started linking single sign-on")
+    return out
+
+
+@router.post("/sso-link/remove")
+def sso_link_remove(payload: dict, request: Request, session: Session = Depends(get_session)):
+    """Take the hand-bound key away: by hand too, with the password and a current code or a backup code (S-OIDC-8)."""
+    name = _admin_password_session(request, session)
+    if not signin.admin_link_state(session):
+        raise HTTPException(409, "This account is not linked to single sign-on")
+    _prove(request, session, name, payload)
+    signin.unbind_admin_key(session, name)
+    return {"status": "ok"}
 
 
 @router.get("/me")
@@ -249,6 +355,8 @@ def me(request: Request, session: Session = Depends(get_session)):
     totp = signin.totp_enabled(session, named) if named else False
     return {"username": user.get("username"), "role": user.get("role"), "group": user.get("group"), "deny": user.get("deny") or [], "totp": totp,
             "source": (row.source or "local") if row else "local", "can_two_step": signin.can_two_step(session, named),
+            "sso_available": signin.oidc_enabled(session) and (user.get("role") == "admin"),
+            "sso_linked": bool(user.get("role") == "admin" and signin.admin_link_state(session)),
             "backup_codes_left": signin.backup_codes_left(session, named) if totp else 0, "backup_codes_old": signin.backup_codes_old(session, named) if totp else False}
 
 
@@ -322,6 +430,8 @@ def _prove(request: Request, session: Session, name: str, payload: dict) -> str:
 def two_step_disable(payload: dict, request: Request, session: Session = Depends(get_session)):
     """Switch it off (S-2FA-3): the password and a current code or a backup code."""
     name = _own_name(request)
+    if signin.source_of(session, name) == "admin" and signin.admin_link_state(session):
+        raise HTTPException(409, "Remove the single sign-on link first: the link needs two-step sign-in.")      # S-2FA-3
     _prove(request, session, name, payload)
     signin.disable_totp(session, name)
     signin.audit(session, name, "Two-step sign-in switched off")
