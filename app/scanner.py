@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import shutil
+import threading
 import zipfile
 from pathlib import Path
 from datetime import datetime
@@ -75,15 +76,37 @@ class ScanAlreadyRunning(RuntimeError):
     """Raised when another library maintenance task prevents a scan from starting."""
 
 
+class ScanStopped(Exception):
+    """The app is shutting down: the current file is left for the next scan."""
+
+
+# Set when the app shuts down. The scan runs in a thread, and the process cannot end before that thread does.
+_stop = threading.Event()
+
+
+def request_stop() -> None:
+    _stop.set()
+
+
+def clear_stop() -> None:
+    _stop.clear()
+
+
+def stop_requested() -> bool:
+    return _stop.is_set()
+
+
 def scan_is_running() -> bool:
     """Return whether the process-wide library maintenance slot is owned by a scan."""
     return current_library_maintenance() == "scan"
 
 
-def hash_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+def hash_file(path: Path, chunk_size: int = 1024 * 1024, stop=None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(chunk_size), b""):
+            if stop is not None and stop():
+                raise ScanStopped()
             h.update(chunk)
     return h.hexdigest()
 
@@ -123,7 +146,8 @@ def _upsert_path(
     existing_id = existing.id if existing else None
     session.rollback()
 
-    content_hash = hash_file(path)
+    scanning = crash_suspects is not None
+    content_hash = hash_file(path, stop=stop_requested) if scanning else hash_file(path)
     geometry_hash = None
     vcount = fcount = None
     bbox = (None, None, None)
@@ -148,12 +172,20 @@ def _upsert_path(
                 # Never parsed in this process -- see app/mesh_worker.py.
                 analysis = pool.run(analyze_file, str(path), thumbnail_color, pool.budget_bytes)
             except MeshWorkerError as e:
+                if scanning and stop_requested():
+                    # The shutdown ended the worker. Saving the file without its measurements would make
+                    # every later scan skip it as unchanged.
+                    raise ScanStopped() from e
                 logger.warning("Mesh analysis failed for %s: %s", rel_path, e)
                 try:
                     analysis = pool.run(preview_file, str(path), thumbnail_color)
                 except Exception as e2:
+                    if scanning and stop_requested():
+                        raise ScanStopped() from e2
                     logger.warning("Preview fallback also failed for %s: %s", rel_path, e2)
             except Exception as e:
+                if scanning and stop_requested():
+                    raise ScanStopped() from e
                 logger.warning("Mesh analysis failed for %s: %s", rel_path, e)
             if analysis is not None:
                 for problem in analysis.get("errors", []):
@@ -228,7 +260,7 @@ def _checkpoint_session(session: Session) -> None:
 def _remove_missing_models(session: Session) -> None:
     """Remove stale DB rows in bounded batches instead of loading the full table."""
     last_id = 0
-    while True:
+    while not stop_requested():
         models = session.exec(
             select(Model3D)
             .where(Model3D.id > last_id)
@@ -274,6 +306,8 @@ def _scan_library(session: Session) -> dict:
     crash_suspects = _load_crash_suspects()
 
     for path in LIBRARY_PATH.rglob("*"):
+        if stop_requested():
+            break
         if not path.is_file():
             continue
         ext = path.suffix.lower()
@@ -281,7 +315,12 @@ def _scan_library(session: Session) -> dict:
             continue
         counters["found"] += 1
         rel_path = str(path.relative_to(LIBRARY_PATH))
-        _upsert_path(session, path, rel_path, counters, crash_suspects=crash_suspects)
+        try:
+            _upsert_path(session, path, rel_path, counters, crash_suspects=crash_suspects)
+        except ScanStopped:
+            session.rollback()
+            _clear_inflight_marker()
+            break
 
         # Persist each completed file immediately. This releases SQLite's writer
         # lock between models instead of holding it while the next model is hashed,
@@ -301,6 +340,12 @@ def _scan_library(session: Session) -> dict:
     # configured checkpoint size). Every model has already been committed above.
     if counters["found"] % SCAN_BATCH_SIZE:
         _checkpoint_session(session)
+
+    if stop_requested():
+        # Part of the library was not looked at, so nothing may be judged missing. The next start scans again.
+        counters["stopped"] = True
+        logger.info("Library scan stopped, the app is shutting down: %s", counters)
+        return counters
 
     _remove_missing_models(session)
 
