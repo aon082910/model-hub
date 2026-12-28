@@ -20,6 +20,7 @@ from app.settings_store import get_setting, set_setting
 
 logger = logging.getLogger("modelhub.telegram")
 CONFIRM_SECONDS = 60
+WAIT_SECONDS = 20                        # how long Telegram holds one question for new messages open
 _pending: dict = {}                      # chat id -> (printer id, expires at) for a cancel waiting for /confirm
 HELP = ("Model Hub bot\n/status: what every printer is doing\n/queue: what is waiting\n"
         "/pause NAME, /resume NAME, /cancel NAME (then /confirm): only if the bot may control printers\n/help")
@@ -37,8 +38,15 @@ def control_allowed(session: Session) -> bool:
     return _s(session, "telegram_control") == "true"
 
 
+def _url(session: Session, method: str) -> str:
+    return f"{channels.TELEGRAM_API}/bot{_s(session, 'telegram_token')}/{method}"
+
+
 def call(session: Session, method: str, payload: Optional[dict] = None, timeout: float = 15) -> dict:
-    r = httpx.post(f"{channels.TELEGRAM_API}/bot{_s(session, 'telegram_token')}/{method}", json=payload or {}, timeout=timeout)
+    return _result(httpx.post(_url(session, method), json=payload or {}, timeout=timeout))
+
+
+def _result(r: httpx.Response):
     data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
     if r.status_code != 200 or not data.get("ok"):
         raise RuntimeError(str(data.get("description") or r.status_code)[:200])
@@ -154,10 +162,15 @@ def handle_update(session: Session, update: dict) -> Optional[str]:
     return answer
 
 
-def poll_once(session: Session, wait: int = 0) -> int:
-    """Fetch and answer pending updates. Returns how many were handled."""
+def _next_request(session: Session, wait: int) -> tuple:
+    """(address, payload) of the question for new messages."""
+    payload = {"offset": int(_s(session, "telegram_offset") or 0), "timeout": wait, "allowed_updates": ["message", "channel_post"]}
+    return _url(session, "getUpdates"), payload
+
+
+def handle_updates(session: Session, updates: Optional[list]) -> int:
+    """Answer the updates and remember how far we got. Returns how many were handled."""
     offset = int(_s(session, "telegram_offset") or 0)
-    updates = call(session, "getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message", "channel_post"]}, timeout=wait + 15)
     for update in updates or []:
         offset = max(offset, int(update.get("update_id", 0)) + 1)
         try:
@@ -169,24 +182,37 @@ def poll_once(session: Session, wait: int = 0) -> int:
     return len(updates or [])
 
 
-def _once() -> bool:
-    with Session(engine) as session:
-        if not enabled(session):
-            return False
-        try:
-            poll_once(session, wait=20)
-        except Exception as e:
-            logger.info("Telegram polling: %s", e)
-            time.sleep(10)
-        return True
+async def _once() -> bool:
+    """One round: ask, wait, answer. The waiting is not done in a thread: a thread cannot be interrupted, so the app
+    could not end before it was over. Messages that arrive while the app stops are answered after the next start."""
+    from starlette.concurrency import run_in_threadpool
+
+    def prepare():
+        with Session(engine) as session:
+            return _next_request(session, WAIT_SECONDS) if enabled(session) else None
+
+    def answer(updates):
+        with Session(engine) as session:
+            handle_updates(session, updates)
+
+    request = await run_in_threadpool(prepare)
+    if not request:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=WAIT_SECONDS + 15) as client:
+            response = await client.post(request[0], json=request[1])
+        await run_in_threadpool(answer, _result(response))
+    except Exception as e:
+        logger.info("Telegram polling: %s", e)
+        await asyncio.sleep(10)
+    return True
 
 
 async def loop() -> None:
     """The background task that listens (started with the app; idle until a bot is set up)."""
-    from starlette.concurrency import run_in_threadpool
     while True:
         try:
-            active = await run_in_threadpool(_once)
+            active = await _once()
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -243,15 +243,14 @@ def test_polling_remembers_where_it_got_to(authed, tidy, hook, monkeypatch):
 
     def fake_call(session, method, payload=None, timeout=15):
         seen.append((method, payload))
-        return updates if method == "getUpdates" else {"message_id": 1}
+        return {"message_id": 1}
     monkeypatch.setattr(telegram_bot, "call", fake_call)
     with Session(engine) as s:
-        assert telegram_bot.poll_once(s) == 2
+        assert telegram_bot._next_request(s, 0)[1]["offset"] == 0
+        assert telegram_bot.handle_updates(s, updates) == 2
         assert telegram_bot._s(s, "telegram_offset") == "12"
-        telegram_bot.poll_once(s)
-    assert seen[0][1]["offset"] == 0 and [m for m, _ in seen].count("sendMessage") == 2 or True
-    assert any(m == "getUpdates" and p["offset"] == 12 for m, p in seen)
-    assert sum(1 for m, p in seen if m == "sendMessage") == 2                                                 # only the chat on the list was answered, each time
+        assert telegram_bot._next_request(s, 0)[1]["offset"] == 12                                            # the next question starts after them
+    assert [(m, p["chat_id"]) for m, p in seen] == [("sendMessage", "111")]                                   # only the chat on the list was answered
 
 
 def test_one_status_message_is_edited_in_place(authed, tidy, monkeypatch):

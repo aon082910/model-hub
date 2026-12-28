@@ -1,8 +1,11 @@
 """The wishlist: save listings for later, mark them in search results, download them all."""
 import httpx
 import pytest
+from sqlmodel import Session, select
 
 from app import downloads, sources
+from app.db import engine
+from app.models import Model3D
 from test_sources import FakeSites
 
 
@@ -12,10 +15,20 @@ def sites(monkeypatch, authed):
     monkeypatch.setattr(sources, "_client", lambda: httpx.Client(transport=httpx.MockTransport(fake)))
     monkeypatch.setattr(downloads, "_ensure_worker", lambda: None)
     downloads._items.clear()
+    _unlink_models()
     _empty(authed)
     yield fake
     _empty(authed)
     downloads._items.clear()
+
+
+def _unlink_models():
+    """Other test files link library models to the listings used here, and a listing in the library is not downloaded."""
+    with Session(engine) as session:
+        for model in session.exec(select(Model3D).where(Model3D.source_id.is_not(None))).all():
+            model.source_provider = model.source_id = None
+            session.add(model)
+        session.commit()
 
 
 def _empty(c):
