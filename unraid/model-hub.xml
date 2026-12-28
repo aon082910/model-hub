@@ -41,6 +41,9 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-21</Date>
   <Changes>
+### 3.3.3
+Fix: with a Telegram bot set up, the container could take up to about 20 seconds to stop. It now stops at once; messages that arrive meanwhile are answered after the next start.
+
 ### 3.3.2
 Fix: the container now stops within seconds while a library scan is running. The scan ends after the current file, keeps what it has done and starts again at the next start; no model is removed by a scan that was cut short. Also: the web UI uses its own main colors.
 
