@@ -38,4 +38,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 ENTRYPOINT ["/entrypoint.sh"]
 # --no-proxy-headers: uvicorn would otherwise take the client address from X-Forwarded-For sent by 127.0.0.1, and a
 # Cloudflare tunnel on the same host would make internet traffic look local. TRUSTED_PROXIES decides instead (S-NET-*).
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8420", "--no-proxy-headers"]
+# --timeout-graceful-shutdown: a request that runs for long (a scan started on the page) must not hold up `docker stop`.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8420", "--no-proxy-headers", "--timeout-graceful-shutdown", "3"]

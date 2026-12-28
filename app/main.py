@@ -23,6 +23,8 @@ logger = logging.getLogger("modelhub")
 
 @asynccontextmanager
 async def lifespan(app):
+    from app import scanner
+    scanner.clear_stop()
     init_db()
     from sqlmodel import Session
     with Session(engine) as session:
@@ -41,6 +43,7 @@ async def lifespan(app):
         from app import telegram_bot
         tasks.append(asyncio.create_task(telegram_bot.loop()))
     yield
+    scanner.request_stop()                         # first: the process waits for the scan thread before it ends
     for task in tasks:
         task.cancel()
     from app.mesh_worker import shutdown_worker_pools
@@ -231,7 +234,7 @@ def _run_scan():
 
     with Session(engine) as session:
         result = scan_library(session)
-        if result.get("added"):
+        if result.get("added") and not result.get("stopped"):
             notify_event(session, "new_files", "Model Hub: new files", f"{result['added']} new model(s) added to your library.")
         return result
 
