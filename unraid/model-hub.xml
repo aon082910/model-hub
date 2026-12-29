@@ -41,6 +41,9 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-21</Date>
   <Changes>
+### 3.3.6
+Security: updated the encryption library (cryptography 51). No change in how the app works.
+
 ### 3.3.5
 Security: updated the libraries that read images, uploads and 3MF files (Pillow 13, python-multipart, lxml). This closes four critical security reports for Pillow. No change in how the app works.
 
