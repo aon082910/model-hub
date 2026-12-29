@@ -15,8 +15,8 @@ from app.settings_store import get_setting, set_setting
 
 logger = logging.getLogger("modelhub.updates")
 
-RELEASES_API = "https://api.github.com/repos/aon082910/model-hub/releases/latest"
-RELEASES_PAGE = "https://github.com/aon082910/model-hub/releases"
+RELEASES_API = "https://api.github.com/repos/AllorNothingHQ/model-hub/releases/latest"
+RELEASES_PAGE = "https://github.com/AllorNothingHQ/model-hub/releases"
 
 
 class UpdateCheckError(Exception):
@@ -25,9 +25,10 @@ class UpdateCheckError(Exception):
 
 def fetch_latest() -> dict:
     """{"tag": "v2.9.0", "url": ...} for the newest release."""
+    # Redirects are followed: GitHub answers 301 when the repository has moved to another owner.
     try:
         r = httpx.get(RELEASES_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "ModelHub-update-check"},
-                      timeout=10, follow_redirects=False)
+                      timeout=10, follow_redirects=True)
     except httpx.HTTPError as e:
         raise UpdateCheckError(f"Could not reach GitHub ({e.__class__.__name__})")
     if r.status_code == 403 or r.status_code == 429:

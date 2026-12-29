@@ -48,7 +48,7 @@ from app.config import CONFIG_PATH
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-USER_AGENT = "ModelHub/2.1 (self-hosted model library; +https://github.com/aon082910/model-hub)"
+USER_AGENT = "ModelHub/2.1 (self-hosted model library; +https://github.com/AllorNothingHQ/model-hub)"
 TIMEOUT = httpx.Timeout(12.0, connect=5.0)
 
 PRINTABLES_API = "https://api.printables.com/graphql/"

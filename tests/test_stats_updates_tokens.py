@@ -144,7 +144,7 @@ def test_the_running_version_is_visible_to_everyone_but_update_details_only_to_t
 def _github(monkeypatch, tag="v9.9.9", status=200, body=None):
     def fake_get(url, **kw):
         assert url == update_check.RELEASES_API and "Authorization" not in kw["headers"]
-        return httpx.Response(status, json=body if body is not None else {"tag_name": tag, "html_url": f"https://github.com/aon082910/model-hub/releases/tag/{tag}"})
+        return httpx.Response(status, json=body if body is not None else {"tag_name": tag, "html_url": f"https://github.com/AllorNothingHQ/model-hub/releases/tag/{tag}"})
     monkeypatch.setattr(update_check.httpx, "get", fake_get)
 
 
@@ -174,6 +174,30 @@ def test_github_trouble_becomes_a_message(authed, monkeypatch, status, body, fra
     _github(monkeypatch, status=status, body=body)
     r = authed.post("/api/system/update-check")
     assert r.status_code == 502 and fragment in r.json()["detail"]
+
+
+def test_the_update_check_follows_github_when_the_repository_has_moved(authed, monkeypatch):
+    """GitHub answers 301 for a repository that was renamed or given to another owner."""
+    asked = []
+
+    def answer(request):
+        asked.append(str(request.url))
+        assert "Authorization" not in request.headers
+        if len(asked) == 1:
+            return httpx.Response(301, headers={"Location": "https://api.github.com/repositories/1/releases/latest"})
+        return httpx.Response(200, json={"tag_name": "v9.9.9", "html_url": "https://github.com/someone/model-hub/releases/tag/v9.9.9"})
+
+    def fake_get(url, headers, timeout, follow_redirects=False):
+        with httpx.Client(transport=httpx.MockTransport(answer), follow_redirects=follow_redirects) as c:
+            return c.get(url, headers=headers)
+    monkeypatch.setattr(update_check.httpx, "get", fake_get)
+    assert update_check.fetch_latest()["tag"] == "v9.9.9"
+    assert len(asked) == 2
+
+
+def test_the_update_check_asks_the_repository_that_publishes_the_releases():
+    assert update_check.RELEASES_API == "https://api.github.com/repos/AllorNothingHQ/model-hub/releases/latest"
+    assert update_check.RELEASES_PAGE == "https://github.com/AllorNothingHQ/model-hub/releases"
 
 
 def test_an_unreachable_github_is_a_message_too(authed, monkeypatch):
