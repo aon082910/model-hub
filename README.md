@@ -8,12 +8,12 @@ Why use it:
 - **Optional AI tagging.** Use a local Ollama, an OpenAI-compatible API, or turn AI off. Nothing leaves your network unless you pick an API.
 - **Run your print shelf.** Track filament, queue prints across printers, and keep a print log.
 
-Image: [allornothing/model-hub](https://hub.docker.com/r/allornothing/model-hub) · Source: [aon082910/model-hub](https://github.com/aon082910/model-hub)
+Image: [allornothing/model-hub](https://hub.docker.com/r/allornothing/model-hub) · Source: [AllorNothingHQ/model-hub](https://github.com/AllorNothingHQ/model-hub)
 
 ## Install
 
 **Unraid:** Docker tab → Add Container, then paste this into the Template field:
-`https://raw.githubusercontent.com/aon082910/model-hub/master/unraid/model-hub.xml`
+`https://raw.githubusercontent.com/AllorNothingHQ/model-hub/master/unraid/model-hub.xml`
 
 **Docker Compose:** run `docker compose up --build` in the repo and open `http://localhost:8420`.
 
@@ -53,4 +53,4 @@ Model Hub follows the AoN Sign-In Spec 2.1.0. No password ships with the app. Pa
 
 ## Help
 
-Questions or bugs: [open an issue](https://github.com/aon082910/model-hub/issues).
+Questions or bugs: [open an issue](https://github.com/AllorNothingHQ/model-hub/issues).

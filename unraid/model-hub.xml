@@ -7,8 +7,8 @@
   <MyIP/>
   <Shell>bash</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/aon082910/model-hub/issues</Support>
-  <Project>https://github.com/aon082910/model-hub</Project>
+  <Support>https://github.com/AllorNothingHQ/model-hub/issues</Support>
+  <Project>https://github.com/AllorNothingHQ/model-hub</Project>
   <Overview>
 Self-hosted, open 3D print file library manager: STL/3MF/OBJ/STEP/FBX
 organization, thumbnails, duplicate detection, tagging, semantic search, smart
@@ -30,9 +30,9 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   </Overview>
   <Category>Tools:Utilities Productivity:</Category>
   <WebUI>http://[IP]:[PORT:8420]/</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/aon082910/model-hub/master/unraid/model-hub.xml</TemplateURL>
-  <ReadMe>https://raw.githubusercontent.com/aon082910/model-hub/master/README.md</ReadMe>
-  <Icon>https://raw.githubusercontent.com/aon082910/model-hub/master/unraid/icon.png</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/AllorNothingHQ/model-hub/master/unraid/model-hub.xml</TemplateURL>
+  <ReadMe>https://raw.githubusercontent.com/AllorNothingHQ/model-hub/master/README.md</ReadMe>
+  <Icon>https://raw.githubusercontent.com/AllorNothingHQ/model-hub/master/unraid/icon.png</Icon>
   <ExtraParams/>
   <PostArgs/>
   <CPUset/>
@@ -41,6 +41,9 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DonateLink/>
   <Date>2026-12-21</Date>
   <Changes>
+### 3.3.4
+Fix: the update check in Settings failed with "GitHub answered with an error (301)" after the project moved to the AllorNothingHQ organization on GitHub. It works again, and a later move no longer breaks it.
+
 ### 3.3.3
 Fix: with a Telegram bot set up, the container could take up to about 20 seconds to stop. It now stops at once; messages that arrive meanwhile are answered after the next start.
 
