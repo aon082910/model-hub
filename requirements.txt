@@ -8,6 +8,7 @@ networkx==3.3
 lxml==6.2.1
 numpy==1.26.4
 scipy==1.13.1
+# Keep at 13.0.0 or newer: older versions have critical security reports.
 pillow==13.0.0
 matplotlib==3.9.2
 python-multipart==0.0.37
