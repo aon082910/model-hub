@@ -1,7 +1,7 @@
 # aon_signin (vendored)
 
 Python module of the AoN Sign-In Spec, copied unchanged from the private repo `aon082910/aon-signin`,
-tag `v2.1.0` (merge commit `b0385481e4454a5005a179172183edadd4a066cb`), folder `python/aon_signin/`.
+tag `v2.2.0` (merge commit `5ecbb8dc3a15fb72092d40c58388b3c682140b4e`), folder `python/aon_signin/`.
 `testdata/cases.json` is that tag's `conformance/cases.json`.
 
 Do not edit these files here. To update: copy the module **and** `cases.json` together from a newer

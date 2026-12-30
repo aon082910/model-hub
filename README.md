@@ -38,7 +38,7 @@ Image: [allornothing/model-hub](https://hub.docker.com/r/allornothing/model-hub)
 
 ## Sign-in
 
-Model Hub follows the AoN Sign-In Spec 2.1.0. No password ships with the app. Passwords are stored as argon2id, sessions as hashes. Ten wrong tries in 15 minutes block that address and user name for the rest of the 15 minutes, and fifty wrong tries from one address block that address for every user name (see `TRUSTED_PROXIES` below).
+Model Hub follows the AoN Sign-In Spec 2.2.0. No password ships with the app. Passwords are stored as argon2id, sessions as hashes. Ten wrong tries in 15 minutes block that address and user name for the rest of the 15 minutes, and fifty wrong tries from one address block that address for every user name (see `TRUSTED_PROXIES` below).
 
 - **Forgot the administrator password:** run `docker exec ModelHub model-hub reset-password`. It clears the password, signs the administrator out everywhere and removes its two-step sign-in. The log then shows a new setup code; set a new password as on the first run.
 - **Behind a reverse proxy or Cloudflare tunnel:** set `TRUSTED_PROXIES` to the proxy's address. Without it, the proxy's own address is used for the login limit, so fifty wrong tries by anyone block everyone for up to 15 minutes (AoN Sign-In S-RATE-4, new in 3.2), the session cookie is not marked secure, and the first password cannot be set through the proxy. The proxy must pass the public host name through unchanged (cloudflared does unless you set an HTTP host header override).

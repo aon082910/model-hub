@@ -1,4 +1,4 @@
-"""Who may use Model Hub, on the AoN Sign-In Spec 2.1.0 (vendored module: app/aon_signin).
+"""Who may use Model Hub, on the AoN Sign-In Spec 2.2.0 (vendored module: app/aon_signin).
 
 * **The administrator** is the first account. Its name is the setting `auth_username`, filled once from
   `AUTH_USERNAME` (default `aon0829`, S-ACCT-1); its password hash is the setting `auth_password_hash`.
@@ -32,13 +32,15 @@ import sys
 import threading
 import time
 from base64 import b64encode
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterator, Optional
 
 from fastapi import Request
 from sqlmodel import Session, select
 
 from app.aon_signin import (
+    Attempt,
     SESSION_MAX_AGE,
     SSO_LIMIT_NAME,
     Limiter,
@@ -345,6 +347,17 @@ LIMITER = Limiter(10, 15 * 60)
 LIMIT_WAIT_SECONDS = 15 * 60
 
 
+@contextmanager
+def given_back_on_error(attempt: Attempt) -> Iterator[None]:
+    """For the check of a password or code. An exception in it is no answer about them, so the counted try is taken
+    back (S-RATE-5)."""
+    try:
+        yield
+    except Exception:
+        attempt.give_back()
+        raise
+
+
 def login_key(request: Request, username: str) -> str:
     return limit_key(client_ip(request), username or "")
 
@@ -546,10 +559,12 @@ _proxy_seen: set = set()
 def _proxy_user(request: Request, session: Session):
     """S-PROXY-1, 2: the account a trusted proxy names in AUTH_PROXY_HEADER (for example Remote-User from Authelia's
     forward auth). Only from a peer in TRUSTED_PROXIES, only an existing account (the administrator only once claimed),
-    never a new one. The header from any other peer is ignored."""
+    never a new one. The header from any other peer is ignored. A header that comes twice names nobody: a proxy that
+    adds its own line leaves the visitor's in place."""
     if not PROXY_HEADER or not PROXIES.trusted(peer(request)):
         return None
-    name = (request.headers.get(PROXY_HEADER) or "").strip()
+    names = request.headers.getlist(PROXY_HEADER)
+    name = names[0].strip() if len(names) == 1 else ""
     if not name or len(name) > 120:
         return None
     user = session_user(session, name)
