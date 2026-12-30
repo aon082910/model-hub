@@ -221,15 +221,12 @@ def test_a_provider_that_asks_for_its_own_second_factor_skips_the_apps_step(admi
         assert s.exec(select(AuthSession).where(AuthSession.username == ADMIN).order_by(AuthSession.id.desc())).first().via == "sso"
 
 
-def test_the_pending_step_after_single_sign_on_counts_toward_the_limiter(admin, sso, monkeypatch):
+def test_the_pending_step_after_single_sign_on_counts_toward_the_limiter(admin, sso):
     c, password, secret, _ = admin
     _link(c, sso, password, secret)
-    failed = []
-    real = auth.LIMITER.fail
-    monkeypatch.setattr(auth.LIMITER, "fail", lambda key, *a, **k: (failed.append(key), real(key, *a, **k))[1])
     _, back = _sign_in_with_sso(sso)
     assert back.headers["location"] == "/?sso_step=1"
-    assert any(ADMIN in key for key in failed)                   # counted under the client address and the administrator's name, like the password step
+    assert [hit[0] for key, hit in auth.LIMITER._hits.items() if key.endswith("|" + ADMIN)] == [1]                   # counted under the client address and the administrator's name, like the password step
 
 
 def test_the_administrators_name_at_the_provider_is_not_a_way_in_without_a_key(admin, sso):
