@@ -163,14 +163,13 @@ async def import_file(
     """Receives a model file pushed in by the Model Hub browser extension
     (or any other client) and files it into the library. Only model files are
     accepted; a .zip is opened and just the model files inside are imported."""
-    content = await file.read()
     ext = Path(file.filename or "").suffix.lower()
     from app.routers.sources import best_effort_link
 
     if ext in ARCHIVE_EXTENSIONS:
         try:
             result = import_uploaded_archive(
-                session, file.filename, content,
+                session, file.filename, file.file,
                 source_url=source_url, designer=designer, license=license,
             )
         except ValueError as e:
@@ -184,7 +183,7 @@ async def import_file(
 
     try:
         model = import_uploaded_file(
-            session, file.filename or "", content,
+            session, file.filename or "", file.file,
             source_url=source_url, designer=designer, license=license,
         )
     except ValueError as e:

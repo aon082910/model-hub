@@ -1035,7 +1035,7 @@ async function renderModelPrints(model) {
       </div>
       <div class="row">
         <select id="print-spool"><option value="">(no filament)</option>${spools.map(f =>
-          `<option value="${f.id}">${esc(spoolText(f))} (${f.remaining_g} g left)</option>`).join('')}</select>
+          `<option value="${f.id}">${esc(spoolText(f))} (${esc(f.remaining_g)} g left)</option>`).join('')}</select>
         <input id="print-grams" type="number" min="0" step="0.1" placeholder="grams used">
         <input id="print-minutes" type="number" min="0" step="1" placeholder="minutes">
       </div>
@@ -1258,11 +1258,11 @@ async function renderModelLinks(model) {
     </div>
     <div id="viewer-estimate-result" class="muted"></div>
     ${model.queue.length ? `<ul class="link-list">${model.queue.map(q =>
-      `<li>Print queue #${q.position + 1}<span class="status-badge status-${esc(q.status)}">${esc(q.status)}</span>${
-        q.estimated_grams != null ? `<span class="muted">${q.estimated_grams} g</span>` : ''}</li>`).join('')}</ul>` : ''}
+      `<li>Print queue #${esc(q.position + 1)}<span class="status-badge status-${esc(q.status)}">${esc(q.status)}</span>${
+        q.estimated_grams != null ? `<span class="muted">${esc(q.estimated_grams)} g</span>` : ''}</li>`).join('')}</ul>` : ''}
     <div class="row">
       <select id="viewer-queue-filament"><option value="">(no filament selected)</option>${spools.map(f =>
-        `<option value="${f.id}">${spoolText(f)} (${f.remaining_g}g left)</option>`).join('')}</select>
+        `<option value="${f.id}">${spoolText(f)} (${esc(f.remaining_g)}g left)</option>`).join('')}</select>
       <button id="viewer-add-queue-btn">Add to print queue</button>
     </div>
 
@@ -1873,7 +1873,7 @@ let projectSupplies = [];
 
 function spoolOptions(selectedId) {
   return projectSpools.map(f => `<option value="${f.id}" ${f.id === selectedId ? 'selected' : ''}>${
-    esc([f.material, f.brand, f.color].filter(Boolean).join(' '))} (${f.remaining_g}g left)</option>`).join('');
+    esc([f.material, f.brand, f.color].filter(Boolean).join(' '))} (${esc(f.remaining_g)}g left)</option>`).join('');
 }
 
 function renderProjectModel(m, locked) {
@@ -1927,7 +1927,7 @@ function renderProject(p) {
   const locked = p.filament_deducted;
   const models = p.models.map(m => renderProjectModel(m, locked)).join('');
   const totals = p.filament_totals.map(t => `
-    <span class="${t.short ? 'filament-short' : ''}">${esc(t.filament_label)}: ${t.grams}g${t.remaining_g != null ? ` (spool has ${t.remaining_g}g)` : ''}${t.short ? ' &mdash; not enough!' : ''}</span>`).join(' · ');
+    <span class="${t.short ? 'filament-short' : ''}">${esc(t.filament_label)}: ${t.grams}g${t.remaining_g != null ? ` (spool has ${esc(t.remaining_g)}g)` : ''}${t.short ? ' &mdash; not enough!' : ''}</span>`).join(' · ');
   const filamentSummary = p.filament_totals.length
     ? `<div class="project-summary">Filament: <b>${p.filament_grams}g</b> &mdash; ${totals}
         ${locked ? '<br><small>Already subtracted from inventory. Move the project back to planning/building to undo.</small>' : ''}</div>`
@@ -2123,7 +2123,7 @@ async function loadShoppingList() {
       : '<p class="muted">Nothing to buy -- every project has the parts it needs.</p>'}
     ${(data.low_filament || []).length ? `
     <h3>Filament running low</h3>
-    <ul class="link-list">${data.low_filament.map(f => `<li>${esc(f.label)} <span class="muted">${f.remaining_g} g left${f.cost != null ? ` &middot; last price $${Number(f.cost).toFixed(2)}` : ''}</span>
+    <ul class="link-list">${data.low_filament.map(f => `<li>${esc(f.label)} <span class="muted">${esc(f.remaining_g)} g left${f.cost != null ? ` &middot; last price $${Number(f.cost).toFixed(2)}` : ''}</span>
       ${safeUrl(f.purchase_url) ? `<a href="${esc(safeUrl(f.purchase_url))}" target="_blank" rel="noopener noreferrer">buy</a>` : ''}</li>`).join('')}</ul>` : ''}`;
   $('#shopping-combine').onchange = (e) => { shoppingCombine = e.target.checked; loadShoppingList(); };
   const copyBtn = $('#shopping-copy');
@@ -3376,7 +3376,7 @@ async function loadCollections() {
   $$('.del-col').forEach(b => b.onclick = async () => { await fetch(`/api/collections/${b.dataset.id}`, { method: 'DELETE' }); loadCollections(); });
 
   const smart = await (await fetch('/api/collections/smart')).json();
-  $('#smart-collections-list').innerHTML = smart.map(s => `<li>${s.name} <button data-id="${s.id}" class="del-smart">delete</button></li>`).join('');
+  $('#smart-collections-list').innerHTML = smart.map(s => `<li>${esc(s.name)} <button data-id="${s.id}" class="del-smart">delete</button></li>`).join('');
   $$('.del-smart').forEach(b => b.onclick = async () => { await fetch(`/api/collections/smart/${b.dataset.id}`, { method: 'DELETE' }); loadCollections(); });
 }
 $('#add-collection-btn').addEventListener('click', async () => {
@@ -3473,9 +3473,9 @@ async function loadFilament() {
   for (const p of slotInfo.printers) for (const sl of p.slots) if (sl.filament_id) loadedIn[sl.filament_id] = `${p.name} slot ${sl.slot}${sl.label ? ' (' + sl.label + ')' : ''}`;
   $('#filament-table tbody').innerHTML = items.map(f => `
     <tr data-id="${f.id}">
-      <td>${f.material}</td><td>${f.brand || ''}</td><td>${f.color || ''}${loadedIn[f.id] ? `<br><small class="muted">loaded in ${esc(loadedIn[f.id])}</small>` : ''}${dryingText(dry[f.id])}</td>
-      <td>${f.remaining_g}g / ${f.spool_weight_g}g</td>
-      <td><input class="fil-price" data-id="${f.id}" type="number" min="0" step="0.01" value="${f.cost ?? ''}" placeholder="price" aria-label="Spool price">
+      <td>${esc(f.material)}</td><td>${esc(f.brand)}</td><td>${esc(f.color)}${loadedIn[f.id] ? `<br><small class="muted">loaded in ${esc(loadedIn[f.id])}</small>` : ''}${dryingText(dry[f.id])}</td>
+      <td>${esc(f.remaining_g)}g / ${esc(f.spool_weight_g)}g</td>
+      <td><input class="fil-price" data-id="${f.id}" type="number" min="0" step="0.01" value="${esc(f.cost)}" placeholder="price" aria-label="Spool price">
         ${f.cost != null && f.spool_weight_g ? `<small class="muted">$${(f.cost / f.spool_weight_g * 1000).toFixed(2)}/kg</small>` : ''}</td>
       <td><button data-id="${f.id}" class="fil-history">prices</button> <button data-id="${f.id}" class="fil-opened" title="Note that this spool was opened today">opened</button> <button data-id="${f.id}" class="fil-dried" title="Note that this spool was dried today">dried</button> ${NFC_OK ? `<button data-id="${f.id}" class="fil-nfc" title="Write this spool's link to an NFC tag">NFC tag</button> <button data-id="${f.id}" class="fil-link-tag" title="Link a tag you already have (any tag number) to this spool">Link a tag</button> ` : ''}<button data-id="${f.id}" class="del-fil">delete</button></td>
     </tr>
@@ -4056,7 +4056,7 @@ async function renderSlotsPanel(printers) {
         ${sl.reported ? `<span class="muted" title="what the printer reports">${sl.reported.color ? `<span class="swatch" style="background:${esc(sl.reported.color)}"></span>` : ''}${sl.reported.empty ? 'empty' : esc([sl.reported.material, sl.reported.name].filter(Boolean).join(' '))}${sl.reported.remain != null ? ` ${sl.reported.remain}%` : ''}</span>` : ''}
         <input class="slot-label" value="${esc(sl.label || '')}" placeholder="name" maxlength="40" aria-label="Slot name" ${readOnly ? 'disabled' : ''}>
         <select class="slot-spool" aria-label="Spool in slot ${sl.slot}" ${readOnly ? 'disabled' : ''}><option value="">(empty)</option>${spools.map(f =>
-          `<option value="${f.id}" ${f.id === sl.filament_id ? 'selected' : ''}>${esc([f.material, f.brand, f.color].filter(Boolean).join(' '))} (${f.remaining_g} g)</option>`).join('')}</select></div>`).join('')}
+          `<option value="${f.id}" ${f.id === sl.filament_id ? 'selected' : ''}>${esc([f.material, f.brand, f.color].filter(Boolean).join(' '))} (${esc(f.remaining_g)} g)</option>`).join('')}</select></div>`).join('')}
     </div>`).join('')}`;
   const save = async (row) => {
     const printer = row.closest('.slot-printer').dataset.printer;
@@ -4164,13 +4164,13 @@ async function loadQueue() {
   $('#queue-list').innerHTML = items.map(i => {
     const m = modelById[i.model_id];
     const basis = { history: 'from your past prints', adjusted: 'adjusted by how long prints really take' }[i.estimate_basis];
-    const est = [i.estimated_grams != null ? `${i.estimated_grams}g` : null,
+    const est = [i.estimated_grams != null ? `${esc(i.estimated_grams)}g` : null,
                  i.estimated_minutes != null ? `${Math.round(i.estimated_minutes)}min${basis ? ` (${basis})` : ''}` : null,
                  i.actual_minutes != null ? `took ${Math.round(i.actual_minutes)}min` : null]
       .filter(Boolean).join(' · ');
     return `
     <li>
-      <span>#${i.position} ${i.review === 'pending' ? '<span class="status-badge status-failed">waiting for approval</span> ' : i.review === 'rejected' ? `<span class="status-badge status-failed" title="${esc(i.review_note || '')}">rejected</span> ` : i.held ? '<span class="status-badge status-failed">on hold</span> ' : ''}${i.owner ? `<span class="muted">by ${esc(i.owner)}</span> ` : ''}${m ? m.filename : 'model ' + i.model_id}${est ? ' — ' + est : ''}
+      <span>#${esc(i.position)} ${i.review === 'pending' ? '<span class="status-badge status-failed">waiting for approval</span> ' : i.review === 'rejected' ? `<span class="status-badge status-failed" title="${esc(i.review_note || '')}">rejected</span> ` : i.held ? '<span class="status-badge status-failed">on hold</span> ' : ''}${i.owner ? `<span class="muted">by ${esc(i.owner)}</span> ` : ''}${esc(m ? m.filename : 'model ' + i.model_id)}${est ? ' — ' + est : ''}
         ${fitData[i.id] && !fitData[i.id].fits ? `<span class="warn-text" title="model ${fitData[i.id].model.map(v => Math.round(v)).join(' x ')} mm, bed ${fitData[i.id].bed.filter(Boolean).join(' x ')} mm">&#9888; too big for ${esc(fitData[i.id].printer)}'s bed</span>` : ''}
         ${ifNow[i.id] ? `<span class="muted">finishes about ${esc(clock(ifNow[i.id]))} if started now</span>` : ''}
         ${i.printer_id && holds[i.printer_id] && i.status === 'queued' ? `<span class="warn-text">&#9888; waiting: ${esc(holds[i.printer_id])}</span>` : ''}
@@ -4282,7 +4282,7 @@ async function loadQueue() {
         <span>${f.color ? `<span class="swatch" style="background:${esc(f.color)}"></span>` : ''}${esc(f.type || 'filament ' + f.index)} ${f.grams} g</span>
         <select class="colour-pick" aria-label="Where ${esc(f.type || 'filament')} comes from">${slots.length
           ? `<option value="">(not counted)</option>${slots.map(sl => `<option value="s${sl.slot}" ${sl.slot === f.suggested_slot ? 'selected' : ''}>slot ${sl.slot}${sl.spool ? ': ' + esc(spoolLabel(sl.spool)) : ' (empty)'}</option>`).join('')}`
-          : `<option value="">(not counted)</option>${spools.map(sp => `<option value="f${sp.id}">${esc(spoolLabel(sp))} (${sp.remaining_g} g)</option>`).join('')}`}</select></div>`).join('')}
+          : `<option value="">(not counted)</option>${spools.map(sp => `<option value="f${sp.id}">${esc(spoolLabel(sp))} (${esc(sp.remaining_g)} g)</option>`).join('')}`}</select></div>`).join('')}
       <div class="row"><button class="colours-save primary">Save</button><button class="colours-clear">Back to one spool</button></div>`;
     li.appendChild(box);
     const save = async (clear) => {
@@ -4777,7 +4777,7 @@ async function loadAnalytics() {
       ${table('By printer', ['Printer', 'Jobs', 'Success', 'Hours', 'Used', 'Cost'], d.by_printer.map(p => [esc(p.printer), p.jobs, rate(p.success_rate), p.hours, p.utilisation == null ? '' : `${p.utilisation}% of ${d.hours_per_day} h a day`, money2(p.cost)]))}
       ${table('By material', ['Material', 'Jobs', 'Success', 'Grams', 'Cost'], d.by_material.map(m => [esc(m.material), m.jobs, rate(m.success_rate), m.grams, money2(m.cost)]))}
       ${table('By customer', ['Customer', 'Jobs', 'Hours', 'Cost'], d.by_customer.map(x => [esc(x.customer), x.jobs, x.hours, money2(x.cost)]))}
-      ${table('Most printed', ['Model', 'Jobs', 'Success'], d.by_model.map(m => [`<a href="#/model/${m.model_id}">${esc(m.filename)}</a>`, m.jobs, rate(m.success_rate)]))}
+      ${table('Most printed', ['Model', 'Jobs', 'Success'], d.by_model.map(m => [`<a href="#/model/${esc(m.model_id)}">${esc(m.filename)}</a>`, m.jobs, rate(m.success_rate)]))}
       ${table('Why prints failed', ['Reason', 'Count'], d.failure_reasons.map(r => [esc(r.label), r.count]))}</div>`;
 }
 $('#analytics-go').addEventListener('click', loadAnalytics);
@@ -4908,7 +4908,7 @@ async function loadStock() {
   const data = await res.json();
   const readOnly = currentUser.role === 'viewer';
   box.innerHTML = (data.items.length ? data.items.map(i => `<div class="stock-row" data-id="${i.id}">
-      <a class="stock-name" href="#/model/${i.model_id}">${esc(i.filename)}${i.sku ? ` <span class="muted">${esc(i.sku)}</span>` : ''}</a>
+      <a class="stock-name" href="#/model/${esc(i.model_id)}">${esc(i.filename)}${i.sku ? ` <span class="muted">${esc(i.sku)}</span>` : ''}</a>
       <span class="${i.low ? 'stock-low' : ''}">on the shelf <b>${i.on_hand}</b>${i.minimum ? ` (minimum ${i.minimum})` : ''}</span>${i.queued ? `<span class="muted">${i.queued} being printed</span>` : ''}
       ${readOnly ? '' : `<button class="stock-minus">&minus;1</button><button class="stock-plus">+1</button><button class="stock-min">Minimum</button><button class="stock-make" ${i.short || true ? '' : 'disabled'}>Make more${i.short ? ` (${i.short})` : ''}</button><button class="stock-delete">&times;</button>`}</div>`).join('')
     : '<p class="muted">Nothing on the shelf list yet.</p>')
@@ -5027,7 +5027,7 @@ async function renderOrderBody(id) {
   card.querySelector('.order-body').innerHTML = `
     ${o.contact ? `<div class="muted">${esc(o.contact)}</div>` : ''}${o.notes ? `<div>${esc(o.notes)}</div>` : ''}
     <table class="facts"><thead><tr><th>Model</th><th>How many</th><th>Price each</th><th>Disc. %</th><th>Line</th><th>Printed</th><th></th></tr></thead><tbody>
-      ${o.items.map(i => `<tr data-item="${i.id}"><td><a href="#/model/${i.model_id}">${esc(i.filename || 'model ' + i.model_id)}</a></td>
+      ${o.items.map(i => `<tr data-item="${i.id}"><td><a href="#/model/${esc(i.model_id)}">${esc(i.filename || 'model ' + i.model_id)}</a></td>
         <td><input class="oi-qty" type="number" min="1" value="${i.quantity}" style="width:5em" ${readOnly ? 'disabled' : ''}></td>
         <td><input class="oi-price" type="number" min="0" step="0.01" value="${i.unit_price ?? ''}" placeholder="${i.suggested_price != null ? i.suggested_price + ' (suggested)' : 'price'}" style="width:8em" ${readOnly ? 'disabled' : ''}></td>
         <td><input class="oi-disc" type="number" min="0" max="100" step="1" value="${i.discount_pct ?? ''}" placeholder="0" style="width:4.5em" aria-label="Discount percent" ${readOnly ? 'disabled' : ''}></td>
@@ -5225,7 +5225,7 @@ function renderCalendar() {
   $('#cal-grid').innerHTML = heads + cells;
   renderCalendarDay();
   $('#cal-unplanned').innerHTML = data.unplanned.length ? data.unplanned.map(u => `
-    <li data-id="${u.id}"><a href="#/model/${u.model_id}">${esc(u.filename || 'model ' + u.model_id)}</a>${u.minutes ? ` <span class="muted">${esc(formatMinutes(u.minutes))}</span>` : ''}
+    <li data-id="${u.id}"><a href="#/model/${esc(u.model_id)}">${esc(u.filename || 'model ' + u.model_id)}</a>${u.minutes ? ` <span class="muted">${esc(formatMinutes(u.minutes))}</span>` : ''}
       <input type="date" class="cal-set-date" aria-label="Day for this print" value="${calSelected || ''}"> <button class="cal-set">Plan for this day</button></li>`).join('')
     + (data.unplanned_total > data.unplanned.length ? `<li class="muted">and ${data.unplanned_total - data.unplanned.length} more</li>` : '')
     : '<li class="muted">Nothing is waiting without a day.</li>';
@@ -5240,7 +5240,7 @@ function renderCalendarDay() {
   panel.innerHTML = `<h3>${esc(dayLabel(calSelected))}</h3>
     ${info && info.overbooked ? `<p class="warn-text">${esc(formatMinutes(info.minutes))} of prints, and your printers have about ${esc(capacity)} for a day.</p>` : ''}
     ${info && info.planned.length ? '<ul>' + info.planned.map(p => `
-      <li data-id="${p.id}"><a href="#/model/${p.model_id}">${esc(p.filename || 'model ' + p.model_id)}</a>
+      <li data-id="${p.id}"><a href="#/model/${esc(p.model_id)}">${esc(p.filename || 'model ' + p.model_id)}</a>
         <span class="muted">${p.minutes ? esc(formatMinutes(p.minutes)) : 'no estimate'}${p.printer ? ' on ' + esc(p.printer) : ''}${p.status === 'printing' ? ' (printing)' : ''}</span>
         ${calHints[p.model_id] ? `<div class="warn-text" title="${esc(calHints[p.model_id].tip || '')}">&#9888; ${esc(hintText(calHints[p.model_id]))}</div>` : ''}
         ${p.short ? `<div class="warn-text">&#9888; ${esc(p.short.spool)} will be short by ${p.short.short_by} g (this print needs ${p.need ?? p.short.need} g)</div>` : ''}
@@ -5252,7 +5252,7 @@ function renderCalendarDay() {
         <button id="cal-repeat-preview">Preview</button><button id="cal-repeat-go" class="primary">Repeat</button></div>
       <div id="cal-repeat-status" class="muted">${calRepeatHtml}</div></div>
     ${info && info.printed.length ? '<h4>Printed</h4><ul>' + info.printed.map(p => `
-      <li><a href="#/model/${p.model_id}">${esc(p.filename || 'model ' + p.model_id)}</a>
+      <li><a href="#/model/${esc(p.model_id)}">${esc(p.filename || 'model ' + p.model_id)}</a>
         ${p.failed ? `<span class="status-badge status-failed">Failed${p.reason && failureReasons ? ': ' + esc((failureReasons.find(r => r.key === p.reason) || {}).label || '') : ''}</span>` : ''}
         <span class="muted">${p.minutes ? esc(formatMinutes(p.minutes)) : ''}${p.has_photo ? ' &middot; has a photo' : ''}</span>
         <label class="button-link cal-photo-btn">${p.has_photo ? 'New photo' : 'Take photo'}<input type="file" accept="image/*" capture="environment" class="cal-photo-input" data-id="${p.id}" hidden></label></li>`).join('') + '</ul>' : ''}`;
@@ -5587,7 +5587,7 @@ async function loadSlicerInbox() {
   box.innerHTML = `<h3>From the slicer${waiting.length ? ` (${waiting.length} waiting)` : ''}</h3>
     <p class="muted">Sliced files that a slicer sent to Model Hub. Those whose name matches a model are already kept with it; the others wait here until you say which model they are for.</p>
     ${data.files.slice(0, 12).map(f => `<div class="file-row" data-id="${f.id}"><b>${esc(f.filename)}</b> <span class="muted">${formatBytes(f.size_bytes)} &middot; ${esc(String(f.sent_at).slice(0, 16).replace('T', ' '))}${f.print_requested ? ' &middot; asked to print' : ''}</span>
-      ${f.status === 'filed' ? `<span>kept with <a href="#/model/${f.model_id}">${esc(f.model || 'a model')}</a></span>`
+      ${f.status === 'filed' ? `<span>kept with <a href="#/model/${esc(f.model_id)}">${esc(f.model || 'a model')}</a></span>`
         : (readOnly ? '' : `<input class="inbox-model" list="inbox-models-${f.id}" placeholder="Which model? (type to search)"><datalist id="inbox-models-${f.id}"></datalist><button class="inbox-file">Keep with it</button>
           ${f.kind === '3mf' ? '<button class="inbox-new">Make a new model from it</button>' : ''}<button class="inbox-delete">Delete</button>`)}</div>`).join('')}
     <span id="inbox-msg" class="muted"></span>`;

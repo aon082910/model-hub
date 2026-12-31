@@ -145,7 +145,8 @@ def new_model(upload_id: int, session: Session = Depends(get_session)):
         raise HTTPException(400, "Only a sliced 3MF contains a model: G-code does not")
     path = print_files.stored_path(row.stored_name)
     try:
-        model = import_uploaded_file(session, row.filename, path.read_bytes())
+        with open(path, "rb") as kept:
+            model = import_uploaded_file(session, row.filename, kept)
     except ValueError as e:
         raise HTTPException(400, str(e))
     slicer_inbox.file_into(session, row, model)

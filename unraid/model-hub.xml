@@ -39,8 +39,13 @@ PDF export, a browser extension for one-click import, and optional webhook notif
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Date>2026-12-30</Date>
+  <Date>2026-12-31</Date>
   <Changes>
+### 3.3.8
+- Security: typed names and unchecked numbers are escaped before they enter the page.
+- Order import reads every sheet that has no order numbers.
+- Large uploads are copied to disk piece by piece and no longer fill the memory.
+
 ### 3.3.7
 Security update of the sign-in (AoN Sign-In 2.2.0): wrong passwords or codes sent at the same moment now all count, so at most 10 are checked in 15 minutes. A wrong current password in a password change now counts too. A sign-in header from a proxy (AUTH_PROXY_HEADER) that arrives twice is refused.
 
