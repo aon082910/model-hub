@@ -1,13 +1,14 @@
 import gc
 import hashlib
-import io
 import json
 import logging
 import shutil
 import threading
+import uuid
 import zipfile
 from pathlib import Path
 from datetime import datetime
+from typing import BinaryIO
 
 from sqlmodel import Session, select
 
@@ -383,13 +384,14 @@ def model_types_text() -> str:
 def import_uploaded_file(
     session: Session,
     filename: str,
-    content: bytes,
+    content: BinaryIO,
     source_url: str = None,
     designer: str = None,
     license: str = None,
 ) -> Model3D:
-    """Save bytes pushed in by the browser extension (or any client) into the
+    """Save an open file pushed in by the browser extension (or any client) into the
     library under an 'imported/' subfolder, then process it like any scanned file.
+    It is copied piece by piece, so a big model is never fully in memory.
     Only model files are accepted (see import_uploaded_archive for zips).
     """
     filename = Path(filename).name          # never a path: the file always lands in imported/
@@ -397,10 +399,15 @@ def import_uploaded_file(
     if ext not in MODEL_EXTENSIONS:
         raise ValueError(f"Unsupported file type: {ext or '(none)'}. Only model files are imported ({model_types_text()}).")
 
-    dest = _unique_destination(LIBRARY_PATH / "imported", filename)
-    dest.write_bytes(content)
-    model = _upsert_path(session, dest, str(dest.relative_to(LIBRARY_PATH)), {})
-    return _describe(session, model, source_url, designer, license)
+    folder = LIBRARY_PATH / "imported"
+    folder.mkdir(parents=True, exist_ok=True)
+    part = folder / f"{uuid.uuid4().hex}.part"          # not a model name: a scan leaves a half-written file alone
+    try:
+        with open(part, "wb") as target:
+            shutil.copyfileobj(content, target, 1024 * 1024)
+        return import_model_from_path(session, part, folder, filename, source_url, designer, license)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 MAX_ARCHIVE_MODELS = 200
@@ -410,17 +417,17 @@ MAX_ARCHIVE_BYTES = 2 * 1024 ** 3          # total uncompressed size of the mode
 def import_uploaded_archive(
     session: Session,
     filename: str,
-    content: bytes,
+    content: BinaryIO,
     source_url: str = None,
     designer: str = None,
     license: str = None,
 ) -> dict:
-    """Import the model files inside a zip (a Printables/Thingiverse 'download
+    """Import the model files inside an open zip file (a Printables/Thingiverse 'download
     all'). Everything else in the archive -- readmes, pictures, slicer
     projects, nested archives -- is ignored, and nothing outside the model
     types is ever written. Returns {'models': [...], 'ignored': n}."""
     stem = Path(Path(filename).name).stem or "archive"
-    return _import_archive(session, io.BytesIO(content), LIBRARY_PATH / "imported" / stem,
+    return _import_archive(session, content, LIBRARY_PATH / "imported" / stem,
                            source_url, designer, license)
 
 

@@ -26,13 +26,12 @@ async def share_target(file: List[UploadFile] = File(...), session: Session = De
     from html import escape
     problems, added = [], 0
     for upload in file[:MAX_FILES]:
-        content = await upload.read()
         name = upload.filename or "shared"
         try:
             if any(name.lower().endswith(ext) for ext in ARCHIVE_EXTENSIONS):
-                added += len((await run_in_threadpool(import_uploaded_archive, session, name, content))["models"])
+                added += len((await run_in_threadpool(import_uploaded_archive, session, name, upload.file))["models"])
             else:
-                await run_in_threadpool(import_uploaded_file, session, name, content)
+                await run_in_threadpool(import_uploaded_file, session, name, upload.file)
                 added += 1
         except ValueError as e:
             problems.append(f"{escape(name[:80])}: {escape(str(e))}")

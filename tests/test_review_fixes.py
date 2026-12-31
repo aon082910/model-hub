@@ -1,9 +1,11 @@
 """Review of 2026-12-31: names put into the page as HTML, orders without an order number, uploads held in memory."""
+import io
 import json
 import re
 import shutil
 import subprocess
 import uuid
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -121,3 +123,81 @@ def test_a_second_sheet_without_order_numbers_is_imported_too(authed):
         for o in authed.get("/api/orders").json()["orders"]:
             if tag in o["customer"]:
                 authed.delete(f"/api/orders/{o['id']}")
+
+
+# ---------------------------------------------------------------- uploads go to disk piece by piece
+def _stl(size: int) -> bytes:
+    return (f"solid t\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex {size} 0 0\n  vertex 0 {size} 0\n"
+            " endloop\nendfacet\nendsolid t\n").encode()
+
+
+@pytest.fixture()
+def no_whole_reads(monkeypatch):
+    """Reading an upload or a kept file whole is an error."""
+    from starlette.datastructures import UploadFile
+
+    real = UploadFile.read
+
+    async def read(self, size: int = -1):
+        assert size is not None and 0 <= size <= 16 * 1024 * 1024, "the whole upload was read into memory"
+        return await real(self, size)
+
+    monkeypatch.setattr(UploadFile, "read", read)
+
+
+@pytest.mark.parametrize("path", ["/api/library/import", "/share-target"])
+def test_an_upload_is_never_whole_in_memory(authed, library_path, no_whole_reads, path):
+    tag = uuid.uuid4().hex[:6]
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("inside.stl", _stl(21))
+    for name, content in ((f"stream_{tag}.stl", _stl(22)), (f"stream_{tag}.zip", archive.getvalue())):
+        r = authed.post(path, files={"file": (name, content, "application/octet-stream")}, follow_redirects=False)
+        assert r.status_code in (200, 303), r.text
+    imported = Path(library_path) / "imported"
+    assert (imported / f"stream_{tag}.stl").read_bytes() == _stl(22)
+    assert (imported / f"stream_{tag}" / "inside.stl").read_bytes() == _stl(21)
+    assert list(imported.rglob("*.part")) == []
+
+
+def test_a_failed_upload_leaves_nothing_in_the_library(authed, library_path):
+    from sqlmodel import Session
+
+    from app.db import engine
+    from app.scanner import import_uploaded_file
+
+    class Broken(io.BytesIO):
+        def read(self, *args):
+            raise OSError("disk full")
+
+    tag = uuid.uuid4().hex[:6]
+    with Session(engine) as session, pytest.raises(OSError):
+        import_uploaded_file(session, f"broken_{tag}.stl", Broken())
+    assert [p for p in Path(library_path).rglob("*") if tag in p.name or p.suffix == ".part"] == []
+
+
+def test_a_model_from_the_slicer_inbox_is_not_read_whole(authed, library_path, monkeypatch):
+    from sqlmodel import Session
+
+    from app import print_files
+    from app.db import engine
+    from app.models import SlicerUpload
+
+    tag = uuid.uuid4().hex[:6]
+    print_files.PRINT_DIR.mkdir(parents=True, exist_ok=True)
+    stored = f"{uuid.uuid4().hex}.3mf"
+    print_files.stored_path(stored).write_bytes(b"invented 3mf " + tag.encode())
+    with Session(engine) as session:
+        row = SlicerUpload(filename=f"inbox_{tag}.3mf", stored_name=stored, kind="3mf", size_bytes=19, sha256=tag)
+        session.add(row)
+        session.commit()
+        upload_id = row.id
+
+    def refuse(self):
+        raise AssertionError("the whole file was read into memory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", refuse)
+        r = authed.post(f"/api/slicer-inbox/{upload_id}/new-model")
+    assert r.status_code == 200, r.text
+    assert (Path(library_path) / "imported" / f"inbox_{tag}.3mf").read_bytes() == b"invented 3mf " + tag.encode()
