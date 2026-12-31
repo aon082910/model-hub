@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -93,3 +94,30 @@ def test_no_template_puts_typed_text_into_the_page_unescaped():
         if not any(p in line for p in PLAIN_TEXT):
             found += [f"{number}: {m.group(0)}" for m in raw.finditer(line)]
     assert not found, "escape these with esc(): " + "; ".join(found)
+
+
+# ---------------------------------------------------------------- orders from a sheet without an order-number column
+def _import_orders(c, text: str) -> dict:
+    r = c.post("/api/orders/import", files={"file": ("orders.csv", text.encode(), "text/csv")})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_second_sheet_without_order_numbers_is_imported_too(authed):
+    tag = uuid.uuid4().hex[:6]
+    header = "Item Name,Quantity,Buyer\n"
+    one = header + f"Hook {tag},1,Ann {tag}\nHook {tag},1,Ann {tag}\nVase {tag},2,Bob {tag}\n"
+    two = header + f"Lamp {tag},1,Cid {tag}\n"
+    try:
+        first = _import_orders(authed, one)
+        assert len(first["orders"]) == 3 and first["skipped"] == []           # two equal rows are two orders
+        second = _import_orders(authed, two)
+        assert [o["customer"] for o in second["orders"]] == [f"Cid {tag}"] and second["skipped"] == []
+        again = _import_orders(authed, one)
+        assert again["orders"] == [] and len(again["skipped"]) == 3           # the same sheet twice still makes no copies
+        longer = _import_orders(authed, one + f"Bowl {tag},1,Dee {tag}\n")    # the sheet of a running month: only its new row
+        assert [o["customer"] for o in longer["orders"]] == [f"Dee {tag}"] and len(longer["skipped"]) == 3
+    finally:
+        for o in authed.get("/api/orders").json()["orders"]:
+            if tag in o["customer"]:
+                authed.delete(f"/api/orders/{o['id']}")

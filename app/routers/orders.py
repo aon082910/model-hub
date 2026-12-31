@@ -1,5 +1,7 @@
 import csv
+import hashlib
 import io
+import json
 import re
 from datetime import date, datetime
 from typing import Optional
@@ -221,9 +223,18 @@ def _money(text) -> Optional[float]:
     return round(float(match.group(0).replace(",", ".")), 2) if match else None
 
 
+def _row_key(row: dict, seen: dict) -> str:
+    """The key of a line without an order number: made from everything in it, so the same export twice makes no copies and another export is not mistaken
+    for it. Equal lines in one file are separate orders (the second gets "-2")."""
+    text = json.dumps(sorted([str(k), str(v or "").strip()] for k, v in row.items()))
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    seen[digest] = seen.get(digest, 0) + 1
+    return f"row-{digest}" + (f"-{seen[digest]}" if seen[digest] > 1 else "")
+
+
 @router.post("/import")
 async def import_orders(request: Request, session: Session = Depends(get_session)):
-    """Turn a shop's order export (Shopify, Etsy, WooCommerce, eBay or any spreadsheet with similar columns) into orders: one per order number,
+    """Turn a shop's order export (Shopify, Etsy, WooCommerce, eBay or any spreadsheet with similar columns) into orders: one per order number (one per line if there is none),
     their lines matched to library models by SKU or title. Lines that match nothing are kept in the order's notes. ?dry=true only reports."""
     form = await request.form()
     upload = form.get("file")
@@ -242,11 +253,12 @@ async def import_orders(request: Request, session: Session = Depends(get_session
     if "item" not in cols and "sku" not in cols:
         raise HTTPException(400, "No column for the item or its SKU was found. Expected headers like Lineitem name, Item Name or SKU")
     groups: dict = {}
+    seen: dict = {}
     for n, row in enumerate(reader):
         if n >= MAX_IMPORT_ROWS:
             break
         get = lambda key: (row.get(cols[key]) or "").strip() if key in cols else ""
-        key = get("order") or f"row-{n + 1}"
+        key = get("order") or _row_key(row, seen)
         g = groups.setdefault(key, {"customer": "", "contact": "", "lines": []})
         g["customer"] = g["customer"] or get("customer")
         g["contact"] = g["contact"] or get("contact")
